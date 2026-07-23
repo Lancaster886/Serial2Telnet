@@ -1,0 +1,376 @@
+"""Tests for the serial worker's thread and I/O boundaries."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from collections.abc import Callable
+
+import pytest
+
+from serial_telnet_bridge.models import SerialConfig
+from serial_telnet_bridge.serial_worker import SerialWorker
+
+
+class FakeSerial:
+    """Thread-safe serial double driven by queued reads."""
+
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+        self.read_items: queue.Queue[bytes | BaseException] = queue.Queue()
+        self.read_started = threading.Event()
+        self.closed = threading.Event()
+        self.read_sizes: list[int] = []
+        self.writes: list[bytes] = []
+        self.write_started = threading.Event()
+        self.allow_writes = threading.Event()
+        self.write_entries = 0
+        self.overlapping_writes = False
+        self.write_error: BaseException | None = None
+        self._state_lock = threading.Lock()
+        self._active_writes = 0
+
+    def read(self, size: int) -> bytes:
+        self.read_sizes.append(size)
+        self.read_started.set()
+        try:
+            item = self.read_items.get(timeout=5)
+        except queue.Empty:
+            return b""
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def write(self, data: bytes) -> int:
+        with self._state_lock:
+            self.write_entries += 1
+            self._active_writes += 1
+            self.overlapping_writes |= self._active_writes > 1
+            self.write_started.set()
+        try:
+            self.allow_writes.wait(timeout=2)
+            if self.write_error is not None:
+                raise self.write_error
+            self.writes.append(data)
+            return len(data)
+        finally:
+            with self._state_lock:
+                self._active_writes -= 1
+
+    def close(self) -> None:
+        self.closed.set()
+        self.read_items.put(b"")
+
+
+class ContentionTrackingLock:
+    """Lock that signals when another thread tries to acquire it while held."""
+
+    def __init__(self) -> None:
+        self.contended = threading.Event()
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> ContentionTrackingLock:
+        if not self._lock.acquire(blocking=False):
+            self.contended.set()
+            self._lock.acquire()
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: object,
+        _exc_value: object,
+        _traceback: object,
+    ) -> None:
+        self._lock.release()
+
+
+def make_worker(
+    *,
+    read_size: int = 4096,
+) -> tuple[SerialWorker, FakeSerial, list[tuple[str, BaseException]]]:
+    serial = FakeSerial()
+    errors: list[tuple[str, BaseException]] = []
+
+    def serial_factory(**kwargs: object) -> FakeSerial:
+        serial.kwargs = kwargs
+        return serial
+
+    worker = SerialWorker(serial_factory=serial_factory, read_size=read_size)
+    return worker, serial, errors
+
+
+def open_worker(
+    worker: SerialWorker,
+    errors: list[tuple[str, BaseException]],
+    on_data: Callable[[bytes], None] | None = None,
+) -> None:
+    worker.open(
+        SerialConfig(port="COM7", baudrate=57600, parity="E"),
+        on_data or (lambda _data: None),
+        lambda message, error: errors.append((message, error)),
+    )
+
+
+def test_open_uses_config_kwargs_and_default_short_timeout() -> None:
+    worker, serial, errors = make_worker()
+
+    open_worker(worker, errors)
+
+    assert serial.kwargs == {
+        "port": "COM7",
+        "baudrate": 57600,
+        "bytesize": 8,
+        "stopbits": 1.0,
+        "parity": "E",
+        "rtscts": False,
+        "xonxoff": False,
+        "dsrdtr": False,
+        "timeout": 0.1,
+    }
+    assert worker.is_open
+    worker.close()
+
+
+def test_read_delivers_raw_non_newline_block_at_fixed_size() -> None:
+    worker, serial, errors = make_worker(read_size=3)
+    delivered: list[bytes] = []
+    delivered_event = threading.Event()
+
+    open_worker(worker, errors, lambda data: (delivered.append(data), delivered_event.set()))
+    serial.read_items.put(b"abc")
+
+    assert delivered_event.wait(timeout=1)
+    assert delivered == [b"abc"]
+    assert serial.read_sizes[0] == 3
+    worker.close()
+
+
+def test_open_failure_reports_error_and_starts_no_read_thread() -> None:
+    open_error = OSError("port unavailable")
+    errors: list[tuple[str, BaseException]] = []
+    worker = SerialWorker(serial_factory=lambda **_kwargs: (_ for _ in ()).throw(open_error))
+
+    with pytest.raises(OSError, match="port unavailable"):
+        open_worker(worker, errors)
+
+    assert errors == [("Failed to open serial port", open_error)]
+    assert not worker.is_open
+    assert not any(thread.name == "SerialWorker-read" for thread in threading.enumerate())
+
+
+def test_concurrent_writes_are_each_one_non_interleaved_serial_write() -> None:
+    worker, serial, errors = make_worker()
+    write_lock = ContentionTrackingLock()
+    worker._write_lock = write_lock
+    open_worker(worker, errors)
+    first = threading.Thread(target=lambda: worker.write(b"first"))
+    second = threading.Thread(target=lambda: worker.write(b"second"))
+
+    first.start()
+    assert serial.write_started.wait(timeout=1)
+    second.start()
+    assert write_lock.contended.wait(timeout=1)
+    assert serial.write_entries == 1
+    serial.allow_writes.set()
+    first.join(timeout=1)
+    second.join(timeout=1)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert serial.writes == [b"first", b"second"]
+    assert not serial.overlapping_writes
+    worker.close()
+
+
+def test_empty_write_returns_zero_without_touching_serial() -> None:
+    worker, serial, errors = make_worker()
+    open_worker(worker, errors)
+
+    assert worker.write(b"") == 0
+    assert serial.write_entries == 0
+    worker.close()
+
+
+def test_read_failure_reports_once_and_stops_read_loop() -> None:
+    worker, serial, errors = make_worker()
+    error_seen = threading.Event()
+    open_worker(worker, errors, lambda _data: None)
+    read_error = OSError("read lost")
+    serial.read_items.put(read_error)
+
+    def error_count() -> bool:
+        if errors:
+            error_seen.set()
+        return error_seen.is_set()
+
+    assert _wait_until(error_count)
+    assert errors == [("Serial read failed", read_error)]
+    assert _wait_until(lambda: not worker.is_open)
+    worker.close()
+
+
+def test_write_failure_reports_error_once_and_raises() -> None:
+    worker, serial, errors = make_worker()
+    serial.allow_writes.set()
+    open_worker(worker, errors)
+    write_error = OSError("write lost")
+    serial.write_error = write_error
+
+    with pytest.raises(OSError, match="write lost"):
+        worker.write(b"payload")
+
+    assert errors == [("Serial write failed", write_error)]
+    worker.close()
+
+
+def test_write_error_callback_can_reenter_write_without_deadlocking() -> None:
+    worker, serial, _errors = make_worker()
+    serial.allow_writes.set()
+    write_error = OSError("write lost")
+    serial.write_error = write_error
+    callback_errors: list[tuple[str, BaseException]] = []
+    reentrant_errors: list[BaseException] = []
+    writer_errors: list[BaseException] = []
+    writer_done = threading.Event()
+
+    def on_error(message: str, error: BaseException) -> None:
+        callback_errors.append((message, error))
+        try:
+            worker.write(b"reentrant")
+        except BaseException as reentrant_error:
+            reentrant_errors.append(reentrant_error)
+
+    worker.open(
+        SerialConfig(port="COM7", baudrate=57600, parity="E"),
+        lambda _data: None,
+        on_error,
+    )
+
+    def write_payload() -> None:
+        try:
+            worker.write(b"payload")
+        except BaseException as error:
+            writer_errors.append(error)
+        finally:
+            writer_done.set()
+
+    writer = threading.Thread(target=write_payload, daemon=True)
+    writer.start()
+
+    assert writer_done.wait(timeout=0.5)
+    assert callback_errors == [("Serial write failed", write_error)]
+    assert len(reentrant_errors) == 1
+    assert isinstance(reentrant_errors[0], RuntimeError)
+    assert str(reentrant_errors[0]) == "Serial port is not open"
+    assert writer_errors == [write_error]
+    worker.close()
+
+
+def test_waiting_writer_observes_stopped_state_before_error_callback() -> None:
+    worker, serial, _errors = make_worker()
+    write_lock = ContentionTrackingLock()
+    worker._write_lock = write_lock
+    write_error = OSError("write lost")
+    serial.write_error = write_error
+    handler_entered = threading.Event()
+    allow_handler = threading.Event()
+    callback_errors: list[tuple[str, BaseException]] = []
+    first_errors: list[BaseException] = []
+    second_errors: list[BaseException] = []
+    first_done = threading.Event()
+    second_done = threading.Event()
+    original_handle_io_error = worker._handle_io_error
+
+    def paused_handle_io_error(
+        message: str,
+        error: BaseException,
+        **kwargs: object,
+    ) -> None:
+        handler_entered.set()
+        allow_handler.wait(timeout=1)
+        original_handle_io_error(message, error, **kwargs)
+
+    worker._handle_io_error = paused_handle_io_error
+    worker.open(
+        SerialConfig(port="COM7", baudrate=57600, parity="E"),
+        lambda _data: None,
+        lambda message, error: callback_errors.append((message, error)),
+    )
+
+    def write_payload(
+        data: bytes,
+        errors: list[BaseException],
+        done: threading.Event,
+    ) -> None:
+        try:
+            worker.write(data)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            done.set()
+
+    first = threading.Thread(
+        target=write_payload,
+        args=(b"first", first_errors, first_done),
+        daemon=True,
+    )
+    second = threading.Thread(
+        target=write_payload,
+        args=(b"second", second_errors, second_done),
+        daemon=True,
+    )
+    first.start()
+    assert serial.write_started.wait(timeout=1)
+    second.start()
+    assert write_lock.contended.wait(timeout=1)
+
+    serial.allow_writes.set()
+    handler_was_paused = handler_entered.wait(timeout=1)
+    second_stopped_while_paused = second_done.wait(timeout=0.5)
+    write_entries_while_paused = serial.write_entries
+    allow_handler.set()
+    first.join(timeout=1)
+    second.join(timeout=1)
+
+    assert handler_was_paused
+    assert second_stopped_while_paused
+    assert write_entries_while_paused == 1
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert first_errors == [write_error]
+    assert len(second_errors) == 1
+    assert isinstance(second_errors[0], RuntimeError)
+    assert str(second_errors[0]) == "Serial port is not open"
+    assert callback_errors == [("Serial write failed", write_error)]
+    worker.close()
+
+
+def test_close_is_idempotent() -> None:
+    worker, serial, errors = make_worker()
+    open_worker(worker, errors)
+
+    worker.close()
+    worker.close()
+
+    assert serial.closed.is_set()
+    assert not worker.is_open
+
+
+def test_close_wakes_read_thread_and_waits_for_exit() -> None:
+    worker, serial, errors = make_worker()
+    open_worker(worker, errors)
+    assert serial.read_started.wait(timeout=1)
+
+    worker.close()
+
+    assert not any(thread.name == "SerialWorker-read" for thread in threading.enumerate())
+
+
+def _wait_until(predicate: Callable[[], bool], timeout: float = 1.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
