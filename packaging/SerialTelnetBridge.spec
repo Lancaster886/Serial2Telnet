@@ -3,21 +3,19 @@
 
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all
-
-
 PROJECT_ROOT = Path(SPECPATH).resolve().parent
 SRC_ROOT = PROJECT_ROOT / "src"
 PACKAGE_ROOT = SRC_ROOT / "serial_telnet_bridge"
 ICON_FILE = PROJECT_ROOT / "assets" / "app.ico"
 VERSION_FILE = PROJECT_ROOT / "packaging" / "version_info.txt"
 
-# Qt loads plugins and support libraries dynamically. Collect its complete
-# package contents so the onedir distribution works without a developer setup.
-pyside_datas, pyside_binaries, pyside_hiddenimports = collect_all("PySide6")
-datas = pyside_datas + [(str(PACKAGE_ROOT / "styles.qss"), "serial_telnet_bridge")]
-binaries = pyside_binaries
-hiddenimports = pyside_hiddenimports
+# PyInstaller's built-in PySide6 hooks collect the Qt modules and platform
+# plugin required by the imports in the application.  Do not collect the
+# entire PySide6 distribution: that would add unused WebEngine, QML, PDF,
+# Designer and multimedia components to the onedir package.
+datas = [(str(PACKAGE_ROOT / "styles.qss"), "serial_telnet_bridge")]
+binaries = []
+hiddenimports = []
 
 analysis = Analysis(
     [str(PROJECT_ROOT / "main.py")],
