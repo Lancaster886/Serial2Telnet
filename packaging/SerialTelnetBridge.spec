@@ -26,9 +26,33 @@ analysis = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # The application only uses QtCore/QtGui/QtWidgets.  Exclude optional
+    # Qt bindings whose hooks otherwise pull their large runtime DLLs in.
+    excludes=[
+        "PySide6.QtQuick",
+        "PySide6.QtQml",
+        "PySide6.QtPdf",
+        "PySide6.QtOpenGL",
+        "PySide6.QtSvg",
+        "PySide6.QtVirtualKeyboard",
+    ],
     noarchive=False,
 )
+# These libraries are optional Qt modules pulled in by the generic PySide6
+# hooks, but no application code imports them.  Filter both their Python
+# bindings and native libraries from the onedir collection.
+_optional_qt = (
+    "QtQuick",
+    "QtQml",
+    "QtPdf",
+    "QtOpenGL",
+    "QtSvg",
+    "QtVirtualKeyboard",
+)
+filtered_binaries = [
+    item for item in analysis.binaries
+    if not any(token in Path(item[0]).name for token in _optional_qt)
+]
 pyz = PYZ(analysis.pure)
 exe_options = {"icon": str(ICON_FILE)} if ICON_FILE.is_file() else {}
 exe = EXE(
@@ -47,7 +71,7 @@ exe = EXE(
 )
 coll = COLLECT(
     exe,
-    analysis.binaries,
+    filtered_binaries,
     analysis.zipfiles,
     analysis.datas,
     strip=False,
