@@ -11,6 +11,7 @@ from contextlib import suppress
 from typing import Final
 
 from .models import TelnetConfig
+from .telnet_input import TelnetInputNormalizer
 from .telnet_protocol import TelnetProtocolParser, escape_outgoing
 
 _QUEUE_SENTINEL: Final = object()
@@ -33,6 +34,7 @@ class _ClientSession:
         self._socket.settimeout(socket_timeout)
         self._outgoing: queue.Queue[bytes | object] = queue.Queue(maxsize=queue_size)
         self._parser = TelnetProtocolParser()
+        self._input_normalizer = TelnetInputNormalizer()
         self._on_data = on_data
         self._on_closed = on_closed
         self._stop_event = threading.Event()
@@ -103,8 +105,9 @@ class _ClientSession:
                         self._send_direct(result.response)
                     except OSError:
                         break
-                if result.data:
-                    self._on_data(result.data)
+                normalized_data = self._input_normalizer.feed(result.data)
+                if normalized_data:
+                    self._on_data(normalized_data)
         finally:
             self.close()
 

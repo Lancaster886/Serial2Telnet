@@ -354,12 +354,74 @@ def test_negotiation_is_replied_only_to_sender_and_never_forwarded() -> None:
             observer.recv(1)
         assert recorder.data == []
 
-        sender.sendall(b"\x00plain\r\n")
+        sender.sendall(b"\x00plain")
 
-        assert _wait_until(lambda: recorder.data == [b"\x00plain\r\n"])
+        assert _wait_until(lambda: recorder.data == [b"\x00plain"])
     finally:
         sender.close()
         observer.close()
+        server.stop()
+
+
+def test_client_crlf_is_normalized_to_one_serial_terminator() -> None:
+    server, recorder = _start_real_server()
+    client = _connect(server)
+    try:
+        assert _wait_until(lambda: recorder.counts[-1:] == [1])
+
+        client.sendall(b"pwd\r\n")
+
+        assert _wait_until(lambda: recorder.data == [b"pwd\r"])
+    finally:
+        client.close()
+        server.stop()
+
+
+def test_client_crlf_split_across_reads_is_normalized() -> None:
+    server, recorder = _start_real_server()
+    client = _connect(server)
+    try:
+        assert _wait_until(lambda: recorder.counts[-1:] == [1])
+
+        client.sendall(b"pwd\r")
+        assert _wait_until(lambda: recorder.data == [b"pwd\r"])
+        client.sendall(b"\nx")
+
+        assert _wait_until(lambda: recorder.data == [b"pwd\r", b"x"])
+    finally:
+        client.close()
+        server.stop()
+
+
+def test_clients_have_independent_input_normalizer_state() -> None:
+    server, recorder = _start_real_server()
+    first = _connect(server)
+    second = _connect(server)
+    try:
+        assert _wait_until(lambda: recorder.counts[-1:] == [2])
+
+        first.sendall(b"first\r")
+        assert _wait_until(lambda: recorder.data == [b"first\r"])
+        second.sendall(b"\n")
+
+        assert _wait_until(lambda: recorder.data == [b"first\r", b"\n"])
+    finally:
+        first.close()
+        second.close()
+        server.stop()
+
+
+def test_serial_crlf_broadcast_is_not_normalized() -> None:
+    server, recorder = _start_real_server()
+    client = _connect(server)
+    try:
+        assert _wait_until(lambda: recorder.counts[-1:] == [1])
+
+        server.broadcast(b"prompt\r\n")
+
+        assert _recv_exact(client, len(b"prompt\r\n")) == b"prompt\r\n"
+    finally:
+        client.close()
         server.stop()
 
 
