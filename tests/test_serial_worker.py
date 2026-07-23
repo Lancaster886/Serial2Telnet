@@ -159,6 +159,110 @@ def test_open_failure_reports_error_and_starts_no_read_thread() -> None:
     assert not any(thread.name == "SerialWorker-read" for thread in threading.enumerate())
 
 
+def test_concurrent_open_calls_create_only_one_connection_and_reader() -> None:
+    factory_entered = threading.Event()
+    allow_factory = threading.Event()
+    factory_calls: list[FakeSerial] = []
+    open_errors: list[BaseException] = []
+    callback_errors: list[tuple[str, BaseException]] = []
+
+    def serial_factory(**kwargs: object) -> FakeSerial:
+        serial = FakeSerial(**kwargs)
+        factory_calls.append(serial)
+        factory_entered.set()
+        allow_factory.wait(timeout=2)
+        return serial
+
+    worker = SerialWorker(serial_factory=serial_factory)
+
+    def open_once() -> None:
+        try:
+            open_worker(worker, callback_errors)
+        except BaseException as error:
+            open_errors.append(error)
+
+    first = threading.Thread(target=open_once)
+    second = threading.Thread(target=open_once)
+    first.start()
+    assert factory_entered.wait(timeout=1)
+    second.start()
+    allow_factory.set()
+    first.join(timeout=1)
+    second.join(timeout=1)
+
+    try:
+        assert not first.is_alive()
+        assert not second.is_alive()
+        assert len(factory_calls) == 1
+        assert len(open_errors) == 1
+        assert isinstance(open_errors[0], RuntimeError)
+        assert sum(thread.name == "SerialWorker-read" for thread in threading.enumerate()) == 1
+    finally:
+        worker.close()
+        for serial in factory_calls:
+            serial.close()
+        _wait_until(
+            lambda: not any(thread.name == "SerialWorker-read" for thread in threading.enumerate())
+        )
+
+    assert factory_calls[0].closed.is_set()
+
+
+def test_close_waits_for_inflight_open_and_closes_created_connection() -> None:
+    factory_entered = threading.Event()
+    allow_factory = threading.Event()
+    close_started = threading.Event()
+    close_finished = threading.Event()
+    serial = FakeSerial()
+    callback_errors: list[tuple[str, BaseException]] = []
+    open_errors: list[BaseException] = []
+
+    def serial_factory(**kwargs: object) -> FakeSerial:
+        serial.kwargs = kwargs
+        factory_entered.set()
+        allow_factory.wait(timeout=2)
+        return serial
+
+    worker = SerialWorker(serial_factory=serial_factory)
+
+    def run_open() -> None:
+        try:
+            open_worker(worker, callback_errors)
+        except BaseException as error:
+            open_errors.append(error)
+
+    def run_close() -> None:
+        close_started.set()
+        worker.close()
+        close_finished.set()
+
+    opener = threading.Thread(target=run_open)
+    closer = threading.Thread(target=run_close)
+    opener.start()
+    assert factory_entered.wait(timeout=1)
+    closer.start()
+    assert close_started.wait(timeout=1)
+
+    close_finished_while_factory_blocked = close_finished.wait(timeout=0.1)
+    allow_factory.set()
+
+    opener.join(timeout=1)
+    closer.join(timeout=1)
+
+    try:
+        assert not close_finished_while_factory_blocked
+        assert not opener.is_alive()
+        assert not closer.is_alive()
+        assert open_errors == []
+        assert callback_errors == []
+        assert serial.closed.is_set()
+        assert not worker.is_open
+        assert not any(thread.name == "SerialWorker-read" for thread in threading.enumerate())
+    finally:
+        worker.close()
+        serial.close()
+
+
 def test_concurrent_writes_are_each_one_non_interleaved_serial_write() -> None:
     worker, serial, errors = make_worker()
     write_lock = ContentionTrackingLock()

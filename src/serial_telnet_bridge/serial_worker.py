@@ -31,6 +31,7 @@ class SerialWorker:
         self._serial_factory = serial_factory
         self._read_size = read_size
         self._read_timeout = read_timeout
+        self._lifecycle_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -48,31 +49,31 @@ class SerialWorker:
 
     def open(self, config: SerialConfig, on_data: DataCallback, on_error: ErrorCallback) -> None:
         """Open ``config`` and start the background block-reading thread."""
-        with self._state_lock:
-            if self._serial is not None or self._read_thread is not None:
-                raise RuntimeError("Serial worker is already open")
-
         serial_kwargs = config.to_serial_kwargs()
         serial_kwargs["timeout"] = self._read_timeout
         try:
-            connection = self._serial_factory(**serial_kwargs)
+            with self._lifecycle_lock:
+                with self._state_lock:
+                    if self._serial is not None or self._read_thread is not None:
+                        raise RuntimeError("Serial worker is already open")
+
+                connection = self._serial_factory(**serial_kwargs)
+                with self._state_lock:
+                    self._stop_event.clear()
+                    self._serial = connection
+                    self._on_data = on_data
+                    self._on_error = on_error
+                    self._error_reported = False
+                    thread = threading.Thread(
+                        target=self._read_loop,
+                        name="SerialWorker-read",
+                        daemon=False,
+                    )
+                    self._read_thread = thread
+                thread.start()
         except SERIAL_ERRORS as error:
             self._notify_error(on_error, "Failed to open serial port", error)
             raise
-
-        with self._state_lock:
-            self._stop_event.clear()
-            self._serial = connection
-            self._on_data = on_data
-            self._on_error = on_error
-            self._error_reported = False
-            thread = threading.Thread(
-                target=self._read_loop,
-                name="SerialWorker-read",
-                daemon=False,
-            )
-            self._read_thread = thread
-        thread.start()
 
     def write(self, data: bytes) -> int:
         """Write one complete byte block without interleaving another write."""
@@ -102,7 +103,7 @@ class SerialWorker:
 
     def close(self, join_timeout: float = 2.0) -> None:
         """Stop I/O, close the port to wake reads, and bound the thread join."""
-        with self._state_lock:
+        with self._lifecycle_lock, self._state_lock:
             self._stop_event.set()
             connection = self._serial
             self._serial = None

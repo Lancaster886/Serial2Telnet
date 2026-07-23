@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -15,6 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from serial_telnet_bridge.controller import BridgeController
 from serial_telnet_bridge.models import BridgeConfig, SerialConfig, ServiceState, TelnetConfig
+from serial_telnet_bridge.telnet_server import TelnetServer
 
 
 class FakeSerialWorker:
@@ -23,11 +25,13 @@ class FakeSerialWorker:
         events: list[str],
         *,
         open_error: BaseException | None = None,
+        open_data: bytes | None = None,
         write_result: int | None = None,
         write_error: BaseException | None = None,
     ) -> None:
         self.events = events
         self.open_error = open_error
+        self.open_data = open_data
         self.write_result = write_result
         self.write_error = write_error
         self.is_open = False
@@ -47,6 +51,8 @@ class FakeSerialWorker:
         self.is_open = True
         self.on_data = on_data
         self.on_error = on_error
+        if self.open_data is not None:
+            on_data(self.open_data)
 
     def write(self, data: bytes) -> int:
         self.events.append(f"serial.write:{data!r}")
@@ -68,17 +74,70 @@ class FakeSerialWorker:
         self.on_error(message, error)
 
 
+class BlockingFirstWriteSerial(FakeSerialWorker):
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        first_write_error: BaseException | None = None,
+    ) -> None:
+        super().__init__(events)
+        self.first_write_error = first_write_error
+        self.first_write_entered = threading.Event()
+        self.allow_first_write = threading.Event()
+        self.physical_writes: list[bytes] = []
+
+    def write(self, data: bytes) -> int:
+        immutable_data = bytes(data)
+        self.events.append(f"serial.write:{immutable_data!r}")
+        if immutable_data == b"early":
+            self.first_write_entered.set()
+            assert self.allow_first_write.wait(timeout=2)
+            if self.first_write_error is not None:
+                raise self.first_write_error
+        self.physical_writes.append(immutable_data)
+        return len(immutable_data)
+
+
+class CloseReleasedBlockingWriteSerial(FakeSerialWorker):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(events)
+        self.write_entered = threading.Event()
+        self.close_released_write = threading.Event()
+        self.allow_write_to_return = threading.Event()
+
+    def write(self, data: bytes) -> int:
+        immutable_data = bytes(data)
+        self.events.append(f"serial.write:{immutable_data!r}")
+        self.write_entered.set()
+        assert self.close_released_write.wait(timeout=2)
+        assert self.allow_write_to_return.wait(timeout=2)
+        return len(immutable_data)
+
+    def close(self) -> None:
+        super().close()
+        self.close_released_write.set()
+
+
 class FakeTelnetServer:
     def __init__(
         self,
         events: list[str],
         *,
         start_error: BaseException | None = None,
+        start_error_after_callbacks: BaseException | None = None,
+        start_client_data: bytes | None = None,
+        start_client_count: int | None = None,
+        after_start_callbacks: Callable[[], None] | None = None,
         stop_entered: threading.Event | None = None,
         allow_stop: threading.Event | None = None,
     ) -> None:
         self.events = events
         self.start_error = start_error
+        self.start_error_after_callbacks = start_error_after_callbacks
+        self.start_client_data = start_client_data
+        self.start_client_count = start_client_count
+        self.after_start_callbacks = after_start_callbacks
         self.stop_entered = stop_entered
         self.allow_stop = allow_stop
         self.is_listening = False
@@ -103,6 +162,14 @@ class FakeTelnetServer:
         self.on_client_data = on_client_data
         self.on_client_count = on_client_count
         self.on_error = on_error
+        if self.start_client_count is not None:
+            on_client_count(self.start_client_count)
+        if self.start_client_data is not None:
+            on_client_data(self.start_client_data)
+        if self.after_start_callbacks is not None:
+            self.after_start_callbacks()
+        if self.start_error_after_callbacks is not None:
+            raise self.start_error_after_callbacks
 
     def broadcast(self, data: bytes) -> None:
         self.events.append(f"telnet.broadcast:{data!r}")
@@ -147,6 +214,23 @@ def make_controller(
 def stop_and_wait(qtbot: Any, controller: BridgeController) -> None:
     with qtbot.waitSignal(controller.stop_finished, timeout=2000):
         controller.request_stop()
+
+
+def loopback_config(port: int = 0) -> BridgeConfig:
+    return BridgeConfig(
+        serial=SerialConfig(port="FAKE", baudrate=115200),
+        telnet=TelnetConfig(host="127.0.0.1", port=port),
+    )
+
+
+def recv_exact(client: socket.socket, size: int) -> bytes:
+    received = bytearray()
+    while len(received) < size:
+        chunk = client.recv(size - len(received))
+        if not chunk:
+            break
+        received.extend(chunk)
+    return bytes(received)
 
 
 def test_internal_cross_thread_signals_only_carry_immutable_values() -> None:
@@ -388,6 +472,280 @@ def test_serial_and_client_callbacks_forward_bytes_and_exact_counters(
     stop_and_wait(qtbot, controller)
 
 
+def test_start_clears_counters_before_serial_open_callback_and_preserves_rx(
+    qtbot: Any,
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = FakeSerialWorker(events, open_data=b"early")
+    server = FakeTelnetServer(events)
+    controller = make_controller(serial, server)
+    serial_signals: list[bytes] = []
+    counters: list[tuple[int, int]] = []
+    controller.serial_data.connect(serial_signals.append)
+    controller.counters_changed.connect(lambda rx, tx: counters.append((rx, tx)))
+
+    controller.start(config)
+
+    assert controller.state is ServiceState.RUNNING
+    assert serial_signals == [b"early"]
+    assert counters == [(0, 0), (5, 0)]
+    stop_and_wait(qtbot, controller)
+
+
+def test_start_caches_synchronous_telnet_callbacks_until_running(
+    qtbot: Any,
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = FakeSerialWorker(events)
+    server = FakeTelnetServer(
+        events,
+        start_client_count=2,
+        start_client_data=b"early-client",
+    )
+    controller = make_controller(serial, server)
+    counters: list[tuple[int, int]] = []
+    client_counts: list[int] = []
+    controller.counters_changed.connect(lambda rx, tx: counters.append((rx, tx)))
+    controller.client_count_changed.connect(client_counts.append)
+
+    controller.start(config)
+    qtbot.waitUntil(lambda: controller.state is ServiceState.RUNNING, timeout=1000)
+    qtbot.waitUntil(lambda: client_counts == [2], timeout=1000)
+
+    assert serial.events.count("serial.write:b'early-client'") == 1
+    assert counters == [(0, 0), (0, 12)]
+    assert client_counts == [2]
+    stop_and_wait(qtbot, controller)
+
+
+def test_startup_drain_preserves_early_then_late_physical_serial_order(
+    qtbot: Any,
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = BlockingFirstWriteSerial(events)
+    server = FakeTelnetServer(events, start_client_data=b"early")
+    controller = make_controller(serial, server)
+    start_returned = threading.Event()
+
+    start_thread = threading.Thread(
+        target=lambda: (controller.start(config), start_returned.set()),
+    )
+    start_thread.start()
+    try:
+        assert serial.first_write_entered.wait(timeout=1)
+
+        server.emit_client_data(b"late")
+        serial.allow_first_write.set()
+        start_thread.join(timeout=1)
+        qtbot.waitUntil(lambda: controller.state is ServiceState.RUNNING, timeout=1000)
+
+        assert start_returned.is_set()
+        assert serial.physical_writes == [b"early", b"late"]
+    finally:
+        serial.allow_first_write.set()
+        start_thread.join(timeout=1)
+        if controller.state in (ServiceState.STARTING, ServiceState.RUNNING):
+            stop_and_wait(qtbot, controller)
+
+
+def test_start_returns_without_waiting_for_startup_buffered_serial_write(
+    qtbot: Any,
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = BlockingFirstWriteSerial(events)
+    server = FakeTelnetServer(events, start_client_data=b"early")
+    controller = make_controller(serial, server)
+    start_returned = threading.Event()
+    start_thread = threading.Thread(
+        target=lambda: (controller.start(config), start_returned.set()),
+    )
+
+    start_thread.start()
+    try:
+        assert serial.first_write_entered.wait(timeout=1)
+        assert start_returned.wait(timeout=0.1)
+    finally:
+        serial.allow_first_write.set()
+        start_thread.join(timeout=1)
+        qtbot.waitUntil(
+            lambda: controller.state is not ServiceState.STARTING,
+            timeout=1000,
+        )
+        if controller.state is ServiceState.RUNNING:
+            stop_and_wait(qtbot, controller)
+
+
+def test_stop_during_startup_drain_discards_later_pending_data(
+    qtbot: Any,
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = BlockingFirstWriteSerial(events)
+    server = FakeTelnetServer(events, start_client_data=b"early")
+    controller = make_controller(serial, server)
+
+    controller.start(config)
+    assert serial.first_write_entered.wait(timeout=1)
+    server.emit_client_data(b"late")
+
+    controller.request_stop()
+    serial.allow_first_write.set()
+    qtbot.waitUntil(lambda: controller.state is ServiceState.STOPPED, timeout=1000)
+    qtbot.waitUntil(lambda: serial.physical_writes == [b"early"], timeout=1000)
+
+    assert "serial.write:b'late'" not in events
+
+
+def test_stop_finishes_only_after_close_releases_and_startup_drain_exits(
+    qtbot: Any,
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = CloseReleasedBlockingWriteSerial(events)
+    server = FakeTelnetServer(events, start_client_data=b"early")
+    controller = make_controller(serial, server)
+    stop_finished: list[bool] = []
+    controller.stop_finished.connect(lambda: stop_finished.append(True))
+
+    controller.start(config)
+    assert serial.write_entered.wait(timeout=1)
+    drain_thread = controller._startup_drain_thread
+    assert drain_thread is not None
+
+    try:
+        controller.request_stop()
+        qtbot.waitUntil(serial.close_released_write.is_set, timeout=1000)
+        qtbot.wait(100)
+
+        assert controller.state is ServiceState.STOPPING
+        assert stop_finished == []
+        assert drain_thread.is_alive()
+
+        serial.allow_write_to_return.set()
+        qtbot.waitUntil(lambda: controller.state is ServiceState.STOPPED, timeout=1000)
+
+        assert stop_finished == [True]
+        assert not drain_thread.is_alive()
+    finally:
+        serial.allow_write_to_return.set()
+
+
+def test_error_during_startup_drain_discards_later_pending_data(
+    qtbot: Any,
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = BlockingFirstWriteSerial(
+        events,
+        first_write_error=OSError("injected write failure"),
+    )
+    server = FakeTelnetServer(events, start_client_data=b"early")
+    controller = make_controller(serial, server)
+
+    controller.start(config)
+    assert serial.first_write_entered.wait(timeout=1)
+    server.emit_client_data(b"late")
+
+    serial.allow_first_write.set()
+    qtbot.waitUntil(lambda: controller.state is ServiceState.STOPPED, timeout=1000)
+
+    assert serial.physical_writes == []
+    assert "serial.write:b'late'" not in events
+
+
+def test_newer_running_client_count_is_not_overwritten_by_startup_snapshot(
+    qtbot: Any,
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = BlockingFirstWriteSerial(events)
+    server = FakeTelnetServer(
+        events,
+        start_client_count=1,
+        start_client_data=b"early",
+    )
+    controller = make_controller(serial, server)
+    client_counts: list[int] = []
+    controller.client_count_changed.connect(client_counts.append)
+
+    controller.start(config)
+    assert serial.first_write_entered.wait(timeout=1)
+    drain_thread = controller._startup_drain_thread
+    assert drain_thread is not None
+
+    try:
+        serial.allow_first_write.set()
+        deadline = time.monotonic() + 1
+        while drain_thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert not drain_thread.is_alive()
+        assert controller.state is ServiceState.RUNNING
+
+        server.emit_client_count(2)
+        qtbot.waitUntil(lambda: bool(client_counts) and client_counts[-1] == 2, timeout=1000)
+        qtbot.wait(50)
+
+        assert client_counts[-1] == 2
+        assert client_counts != [2, 1]
+    finally:
+        serial.allow_first_write.set()
+        if controller.state is ServiceState.RUNNING:
+            stop_and_wait(qtbot, controller)
+
+
+def test_start_discards_buffered_client_data_when_telnet_start_fails(
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = FakeSerialWorker(events)
+    server = FakeTelnetServer(
+        events,
+        start_client_data=b"must-not-write",
+        start_client_count=1,
+        start_error_after_callbacks=OSError("late bind failure"),
+    )
+    controller = make_controller(serial, server)
+    counters: list[tuple[int, int]] = []
+    client_counts: list[int] = []
+    controller.counters_changed.connect(lambda rx, tx: counters.append((rx, tx)))
+    controller.client_count_changed.connect(client_counts.append)
+
+    controller.start(config)
+
+    assert controller.state is ServiceState.ERROR
+    assert not any(event.startswith("serial.write:") for event in events)
+    assert events[-2:] == ["telnet.stop", "serial.close"]
+    assert counters == [(0, 0)]
+    assert client_counts == []
+
+
+def test_start_discards_buffered_client_data_when_start_is_cancelled(
+    config: BridgeConfig,
+) -> None:
+    events: list[str] = []
+    serial = FakeSerialWorker(events)
+    server = FakeTelnetServer(
+        events,
+        start_client_data=b"must-not-write",
+        start_client_count=1,
+    )
+    controller = make_controller(serial, server)
+    server.after_start_callbacks = controller.request_stop
+    client_counts: list[int] = []
+    controller.client_count_changed.connect(client_counts.append)
+
+    controller.start(config)
+
+    assert controller.state is ServiceState.STOPPED
+    assert not any(event.startswith("serial.write:") for event in events)
+    assert events[-2:] == ["telnet.stop", "serial.close"]
+    assert client_counts == [0]
+
+
 def test_data_callbacks_from_worker_thread_emit_gui_signals_in_controller_thread(
     qtbot: Any,
     config: BridgeConfig,
@@ -483,3 +841,115 @@ def test_successful_restart_resets_counters_but_stop_does_not(
     assert controller.state is ServiceState.RUNNING
     assert counters[-1] == (0, 0)
     stop_and_wait(qtbot, controller)
+
+
+def test_loopback_occupied_port_rolls_back_serial_and_listener() -> None:
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen()
+    occupied_port = int(blocker.getsockname()[1])
+    events: list[str] = []
+    serial = FakeSerialWorker(events)
+    server = TelnetServer(socket_timeout=0.05)
+    controller = BridgeController(lambda: serial, lambda: server)
+
+    try:
+        controller.start(loopback_config(occupied_port))
+
+        assert controller.state is ServiceState.ERROR
+        assert not serial.is_open
+        assert not server.is_listening
+        assert events == ["serial.open", "serial.close"]
+    finally:
+        blocker.close()
+
+
+def test_loopback_serial_runtime_error_stops_and_allows_port_rebind(
+    qtbot: Any,
+) -> None:
+    events: list[str] = []
+    first_serial = FakeSerialWorker(events)
+    second_serial = FakeSerialWorker(events)
+    first_server = TelnetServer(socket_timeout=0.05)
+    second_server = TelnetServer(socket_timeout=0.05)
+    serials = [first_serial, second_serial]
+    servers = [first_server, second_server]
+    controller = BridgeController(
+        lambda: serials.pop(0),
+        lambda: servers.pop(0),
+    )
+
+    controller.start(loopback_config())
+    assert controller.state is ServiceState.RUNNING
+    first_address = first_server.bound_address
+    assert first_address is not None
+    port = first_address[1]
+
+    first_serial.emit_error("Serial read failed", OSError("injected"))
+    qtbot.waitUntil(lambda: controller.state is ServiceState.STOPPED, timeout=2000)
+
+    controller.start(loopback_config(port))
+
+    assert controller.state is ServiceState.RUNNING
+    assert second_server.bound_address == ("127.0.0.1", port)
+    stop_and_wait(qtbot, controller)
+
+
+def test_loopback_two_clients_bridge_broadcast_disconnect_and_stop(
+    qtbot: Any,
+) -> None:
+    events: list[str] = []
+    serial = FakeSerialWorker(events)
+    server = TelnetServer(socket_timeout=0.05)
+    controller = BridgeController(lambda: serial, lambda: server)
+    client_counts: list[int] = []
+    counters: list[tuple[int, int]] = []
+    controller.client_count_changed.connect(client_counts.append)
+    controller.counters_changed.connect(lambda rx, tx: counters.append((rx, tx)))
+    first_client: socket.socket | None = None
+    second_client: socket.socket | None = None
+
+    try:
+        controller.start(loopback_config())
+        address = server.bound_address
+        assert address is not None
+        first_client = socket.create_connection(address, timeout=1)
+        second_client = socket.create_connection(address, timeout=1)
+        first_client.settimeout(1)
+        second_client.settimeout(1)
+        qtbot.waitUntil(
+            lambda: bool(client_counts) and client_counts[-1] == 2,
+            timeout=2000,
+        )
+
+        first_client.sendall(b"client-data")
+        qtbot.waitUntil(
+            lambda: events.count("serial.write:b'client-data'") == 1,
+            timeout=2000,
+        )
+
+        serial.emit_data(b"serial-data")
+        assert recv_exact(first_client, len(b"serial-data")) == b"serial-data"
+        assert recv_exact(second_client, len(b"serial-data")) == b"serial-data"
+
+        first_client.close()
+        first_client = None
+        qtbot.waitUntil(
+            lambda: bool(client_counts) and client_counts[-1] == 1,
+            timeout=2000,
+        )
+
+        stop_and_wait(qtbot, controller)
+
+        assert client_counts[-1] == 0
+        assert counters[-1] == (len(b"serial-data"), len(b"client-data"))
+        assert not serial.is_open
+        assert not server.is_listening
+        assert second_client.recv(1) == b""
+    finally:
+        if controller.state in (ServiceState.STARTING, ServiceState.RUNNING):
+            stop_and_wait(qtbot, controller)
+        if first_client is not None:
+            first_client.close()
+        if second_client is not None:
+            second_client.close()

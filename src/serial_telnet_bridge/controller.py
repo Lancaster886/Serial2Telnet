@@ -13,6 +13,7 @@ from .serial_worker import SerialWorker
 from .telnet_server import TelnetServer
 
 LOGGER = logging.getLogger(__name__)
+STARTUP_DRAIN_JOIN_TIMEOUT = 1.0
 
 SerialWorkerFactory = Callable[[], SerialWorker]
 TelnetServerFactory = Callable[[], TelnetServer]
@@ -31,6 +32,9 @@ class BridgeController(QObject):
 
     _runtime_error_signal = Signal(int, str)
     _cleanup_finished_signal = Signal(int, str)
+    _counters_refresh_signal = Signal(int, int, int)
+    _client_count_refresh_signal = Signal(int, int, int)
+    _startup_drained_signal = Signal(int, str, str, str)
 
     def __init__(
         self,
@@ -46,14 +50,27 @@ class BridgeController(QObject):
         self._serial_worker: SerialWorker | None = None
         self._telnet_server: TelnetServer | None = None
         self._cleanup_thread: threading.Thread | None = None
+        self._startup_drain_thread: threading.Thread | None = None
         self._rx_bytes = 0
         self._tx_bytes = 0
+        self._published_rx_bytes = 0
+        self._published_tx_bytes = 0
+        self._starting_client_data: list[bytes] = []
+        self._client_count_sequence = 0
+        self._published_client_count_sequence = 0
+        self._starting_client_count: tuple[int, int] | None = None
         self._runtime_error_signal.connect(
             self._handle_runtime_error,
             Qt.ConnectionType.QueuedConnection,
         )
         self._cleanup_finished_signal.connect(
             self._finish_stop,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._counters_refresh_signal.connect(self._refresh_counters)
+        self._client_count_refresh_signal.connect(self._refresh_client_count)
+        self._startup_drained_signal.connect(
+            self._publish_started,
             Qt.ConnectionType.QueuedConnection,
         )
 
@@ -74,6 +91,14 @@ class BridgeController(QObject):
                 self._generation += 1
                 generation = self._generation
                 self._state = ServiceState.STARTING
+                self._rx_bytes = 0
+                self._tx_bytes = 0
+                self._published_rx_bytes = 0
+                self._published_tx_bytes = 0
+                self._starting_client_data.clear()
+                self._client_count_sequence = 0
+                self._published_client_count_sequence = 0
+                self._starting_client_count = None
 
         if current_state is not None:
             if current_state is ServiceState.STOPPING:
@@ -83,6 +108,7 @@ class BridgeController(QObject):
             return
 
         self.state_changed.emit(ServiceState.STARTING, "正在启动")
+        self.counters_changed.emit(0, 0)
 
         serial_worker: SerialWorker | None = None
         telnet_server: TelnetServer | None = None
@@ -146,9 +172,26 @@ class BridgeController(QObject):
                 )
             else:
                 start_cancelled = False
-                self._rx_bytes = 0
-                self._tx_bytes = 0
-                self._state = ServiceState.RUNNING
+                if self._starting_client_data:
+                    startup_drain_thread = threading.Thread(
+                        target=self._drain_starting_client_data,
+                        args=(
+                            generation,
+                            serial_worker,
+                            serial_name,
+                            endpoint,
+                            command,
+                        ),
+                        name="BridgeStartupDrain",
+                        daemon=False,
+                    )
+                    self._startup_drain_thread = startup_drain_thread
+                    starting_client_count = None
+                else:
+                    startup_drain_thread = None
+                    self._state = ServiceState.RUNNING
+                    starting_client_count = self._starting_client_count
+                    self._starting_client_count = None
 
         if start_aborted:
             self._rollback_start(serial_worker, telnet_server)
@@ -156,9 +199,19 @@ class BridgeController(QObject):
                 self._finish_stop(generation, "")
             return
 
-        self.counters_changed.emit(0, 0)
-        self.runtime_changed.emit(serial_name, endpoint, command)
-        self.state_changed.emit(ServiceState.RUNNING, "运行中")
+        if startup_drain_thread is not None:
+            startup_drain_thread.start()
+            return
+
+        if starting_client_count is not None:
+            sequence, count = starting_client_count
+            self._client_count_refresh_signal.emit(generation, sequence, count)
+        self._publish_started(
+            generation,
+            serial_name,
+            endpoint,
+            command,
+        )
 
     @Slot()
     def request_stop(self) -> None:
@@ -169,7 +222,7 @@ class BridgeController(QObject):
             generation = self._generation
             starting = self._state is ServiceState.STARTING
             self._state = ServiceState.STOPPING
-            if starting:
+            if starting and self._startup_drain_thread is None:
                 cleanup_thread = None
             else:
                 cleanup_thread = threading.Thread(
@@ -206,6 +259,9 @@ class BridgeController(QObject):
                 return
             self._serial_worker = None
             self._telnet_server = None
+            self._startup_drain_thread = None
+            self._starting_client_data.clear()
+            self._starting_client_count = None
             self._state = ServiceState.ERROR
         self.state_changed.emit(ServiceState.ERROR, "启动失败")
         self.error_occurred.emit(user_message)
@@ -229,7 +285,7 @@ class BridgeController(QObject):
             counters = (self._rx_bytes, self._tx_bytes)
             telnet_server = self._telnet_server
 
-        self.counters_changed.emit(*counters)
+        self._counters_refresh_signal.emit(generation, *counters)
         self.serial_data.emit(immutable_data)
         if telnet_server is None:
             return
@@ -246,7 +302,12 @@ class BridgeController(QObject):
     def _handle_client_data(self, generation: int, data: bytes) -> None:
         immutable_data = bytes(data)
         with self._lock:
-            if generation != self._generation or self._state is not ServiceState.RUNNING:
+            if generation != self._generation:
+                return
+            if self._state is ServiceState.STARTING:
+                self._starting_client_data.append(immutable_data)
+                return
+            if self._state is not ServiceState.RUNNING:
                 return
             serial_worker = self._serial_worker
         if serial_worker is None:
@@ -270,13 +331,109 @@ class BridgeController(QObject):
                 return
             self._tx_bytes += written
             counters = (self._rx_bytes, self._tx_bytes)
-        self.counters_changed.emit(*counters)
+        self._counters_refresh_signal.emit(generation, *counters)
 
-    def _handle_client_count(self, generation: int, count: int) -> None:
+    def _drain_starting_client_data(
+        self,
+        generation: int,
+        serial_worker: SerialWorker,
+        serial_name: str,
+        endpoint: str,
+        command: str,
+    ) -> None:
+        while True:
+            with self._lock:
+                if generation != self._generation or self._state is not ServiceState.STARTING:
+                    return
+                if self._starting_client_data:
+                    data = self._starting_client_data.pop(0)
+                else:
+                    self._state = ServiceState.RUNNING
+                    starting_client_count = self._starting_client_count
+                    self._starting_client_count = None
+                    break
+
+            try:
+                written = serial_worker.write(data)
+            except Exception as error:
+                with self._lock:
+                    if generation == self._generation and self._state is ServiceState.STARTING:
+                        self._starting_client_data.clear()
+                self._queue_runtime_error(
+                    generation,
+                    "serial",
+                    "Serial write failed",
+                    error,
+                )
+                return
+
+            if written <= 0:
+                continue
+            with self._lock:
+                if generation != self._generation or self._state is not ServiceState.STARTING:
+                    return
+                self._tx_bytes += written
+                counters = (self._rx_bytes, self._tx_bytes)
+            self._counters_refresh_signal.emit(generation, *counters)
+
+        if starting_client_count is not None:
+            sequence, count = starting_client_count
+            self._client_count_refresh_signal.emit(generation, sequence, count)
+        self._startup_drained_signal.emit(generation, serial_name, endpoint, command)
+
+    @Slot(int, str, str, str)
+    def _publish_started(
+        self,
+        generation: int,
+        serial_name: str,
+        endpoint: str,
+        command: str,
+    ) -> None:
         with self._lock:
             if generation != self._generation or self._state is not ServiceState.RUNNING:
                 return
-        self.client_count_changed.emit(int(count))
+        self.runtime_changed.emit(serial_name, endpoint, command)
+        self.state_changed.emit(ServiceState.RUNNING, "运行中")
+
+    def _handle_client_count(self, generation: int, count: int) -> None:
+        with self._lock:
+            if generation != self._generation:
+                return
+            immutable_count = int(count)
+            if self._state not in (ServiceState.STARTING, ServiceState.RUNNING):
+                return
+            self._client_count_sequence += 1
+            update = (self._client_count_sequence, immutable_count)
+            if self._state is ServiceState.STARTING:
+                self._starting_client_count = update
+                return
+        self._client_count_refresh_signal.emit(generation, *update)
+
+    @Slot(int, int, int)
+    def _refresh_client_count(self, generation: int, sequence: int, count: int) -> None:
+        with self._lock:
+            if generation != self._generation or self._state not in (
+                ServiceState.STARTING,
+                ServiceState.RUNNING,
+            ):
+                return
+            if sequence <= self._published_client_count_sequence:
+                return
+            self._published_client_count_sequence = sequence
+        self.client_count_changed.emit(count)
+
+    @Slot(int, int, int)
+    def _refresh_counters(self, generation: int, rx_bytes: int, tx_bytes: int) -> None:
+        with self._lock:
+            if generation != self._generation or self._state not in (
+                ServiceState.STARTING,
+                ServiceState.RUNNING,
+            ):
+                return
+            self._published_rx_bytes = max(self._published_rx_bytes, rx_bytes)
+            self._published_tx_bytes = max(self._published_tx_bytes, tx_bytes)
+            counters = (self._published_rx_bytes, self._published_tx_bytes)
+        self.counters_changed.emit(*counters)
 
     def _queue_runtime_error(
         self,
@@ -318,6 +475,8 @@ class BridgeController(QObject):
         telnet_server: TelnetServer | None,
     ) -> None:
         cleanup_error = False
+        with self._lock:
+            startup_drain_thread = self._startup_drain_thread
         if telnet_server is not None:
             try:
                 telnet_server.stop()
@@ -330,6 +489,19 @@ class BridgeController(QObject):
             except Exception:
                 cleanup_error = True
                 LOGGER.exception("Failed to close serial worker")
+        if (
+            startup_drain_thread is not None
+            and startup_drain_thread is not threading.current_thread()
+        ):
+            startup_drain_thread.join(timeout=STARTUP_DRAIN_JOIN_TIMEOUT)
+            if startup_drain_thread.is_alive():
+                cleanup_error = True
+                LOGGER.error(
+                    "Startup drain did not stop within %.1f seconds; continuing to wait",
+                    STARTUP_DRAIN_JOIN_TIMEOUT,
+                )
+                while startup_drain_thread.is_alive():
+                    startup_drain_thread.join(timeout=STARTUP_DRAIN_JOIN_TIMEOUT)
         message = "停止服务时发生错误，资源可能未完全释放。" if cleanup_error else ""
         self._cleanup_finished_signal.emit(generation, message)
 
@@ -341,6 +513,9 @@ class BridgeController(QObject):
             self._serial_worker = None
             self._telnet_server = None
             self._cleanup_thread = None
+            self._startup_drain_thread = None
+            self._starting_client_data.clear()
+            self._starting_client_count = None
             self._state = ServiceState.STOPPED
 
         self.client_count_changed.emit(0)
