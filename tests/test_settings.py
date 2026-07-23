@@ -99,4 +99,4 @@ def test_resource_path_rejects_missing_resources(monkeypatch: pytest.MonkeyPatch
     monkeypatch.delattr(sys, "_MEIPASS", raising=False)
 
     with pytest.raises(FileNotFoundError):
-        resource_path("styles.qss")
+        resource_path("definitely-missing-resource.qss")
