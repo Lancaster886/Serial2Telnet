@@ -28,6 +28,8 @@ class SerialWorker:
         read_size: int = 4096,
         read_timeout: float = 0.1,
     ) -> None:
+        if read_size <= 0:
+            raise ValueError("read_size must be positive")
         self._serial_factory = serial_factory
         self._read_size = read_size
         self._read_timeout = read_timeout
@@ -134,7 +136,15 @@ class SerialWorker:
                 if connection is None:
                     return
                 try:
-                    data = connection.read(self._read_size)
+                    data = connection.read(1)
+                    if data:
+                        remaining_capacity = self._read_size - len(data)
+                        available = min(
+                            max(int(connection.in_waiting), 0),
+                            remaining_capacity,
+                        )
+                        if available:
+                            data += connection.read(available)
                 except SERIAL_ERRORS as error:
                     if not self._stop_event.is_set():
                         self._handle_io_error("Serial read failed", error)
