@@ -233,6 +233,60 @@ def recv_exact(client: socket.socket, size: int) -> bytes:
     return bytes(received)
 
 
+def complete_telnet_negotiation(client: socket.socket) -> None:
+    """Reply to the standard server commands needed before application I/O."""
+    iac = b"\xff"
+    will = b"\xfb"
+    wont = b"\xfc"
+    do = b"\xfd"
+    sb = b"\xfa"
+    se = b"\xf0"
+    ttype = b"\x18"
+    naws = b"\x1f"
+    new_environ = b"\x27"
+    deadline = time.monotonic() + 1.0
+    quiet_deadline = time.monotonic() + 0.1
+
+    while time.monotonic() < deadline:
+        try:
+            data = client.recv(512)
+        except TimeoutError:
+            if time.monotonic() >= quiet_deadline:
+                return
+            continue
+        if not data:
+            raise AssertionError("Telnet server closed during negotiation")
+
+        index = 0
+        while index < len(data):
+            if data[index : index + 1] != iac or index + 2 >= len(data):
+                index += 1
+                continue
+            command = data[index + 1 : index + 2]
+            option = data[index + 2 : index + 3]
+            if command == do:
+                if option == new_environ:
+                    client.sendall(iac + wont + option)
+                else:
+                    client.sendall(iac + will + option)
+                    if option == naws:
+                        client.sendall(iac + sb + naws + b"\x00P\x00\x18" + iac + se)
+            elif command == will:
+                client.sendall(iac + do + option)
+            elif command == sb:
+                end = data.find(iac + se, index + 2)
+                if end == -1:
+                    break
+                if option == ttype and data[index + 3 : index + 4] == b"\x01":
+                    client.sendall(iac + sb + ttype + b"\x00XTERM" + iac + se)
+                index = end + 2
+                continue
+            index += 3
+        quiet_deadline = time.monotonic() + 0.1
+
+    raise AssertionError("Telnet negotiation did not become quiet")
+
+
 def test_internal_cross_thread_signals_only_carry_immutable_values() -> None:
     events: list[str] = []
     controller = make_controller(FakeSerialWorker(events), FakeTelnetServer(events))
@@ -917,6 +971,8 @@ def test_loopback_two_clients_bridge_broadcast_disconnect_and_stop(
         second_client = socket.create_connection(address, timeout=1)
         first_client.settimeout(1)
         second_client.settimeout(1)
+        complete_telnet_negotiation(first_client)
+        complete_telnet_negotiation(second_client)
         qtbot.waitUntil(
             lambda: bool(client_counts) and client_counts[-1] == 2,
             timeout=2000,
