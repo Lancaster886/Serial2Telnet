@@ -29,18 +29,35 @@ class FakeSerial:
         self.overlapping_writes = False
         self.write_error: BaseException | None = None
         self._state_lock = threading.Lock()
+        self._buffer_lock = threading.Lock()
+        self._read_buffer = bytearray()
         self._active_writes = 0
 
     def read(self, size: int) -> bytes:
         self.read_sizes.append(size)
         self.read_started.set()
+        with self._buffer_lock:
+            if self._read_buffer:
+                return self._take_buffered(size)
         try:
             item = self.read_items.get(timeout=5)
         except queue.Empty:
             return b""
         if isinstance(item, BaseException):
             raise item
-        return item
+        with self._buffer_lock:
+            self._read_buffer.extend(item)
+            return self._take_buffered(size)
+
+    @property
+    def in_waiting(self) -> int:
+        with self._buffer_lock:
+            return len(self._read_buffer)
+
+    def _take_buffered(self, size: int) -> bytes:
+        data = bytes(self._read_buffer[:size])
+        del self._read_buffer[:size]
+        return data
 
     def write(self, data: bytes) -> int:
         with self._state_lock:
@@ -132,18 +149,69 @@ def test_open_uses_config_kwargs_and_default_short_timeout() -> None:
     worker.close()
 
 
-def test_read_delivers_raw_non_newline_block_at_fixed_size() -> None:
-    worker, serial, errors = make_worker(read_size=3)
+def test_read_delivers_available_burst_after_one_blocking_byte() -> None:
+    worker, serial, errors = make_worker(read_size=4)
     delivered: list[bytes] = []
     delivered_event = threading.Event()
 
     open_worker(worker, errors, lambda data: (delivered.append(data), delivered_event.set()))
     serial.read_items.put(b"abc")
 
-    assert delivered_event.wait(timeout=1)
-    assert delivered == [b"abc"]
-    assert serial.read_sizes[0] == 3
-    worker.close()
+    try:
+        assert delivered_event.wait(timeout=1)
+        assert delivered == [b"abc"]
+        assert serial.read_sizes[:2] == [1, 2]
+    finally:
+        worker.close()
+
+
+def test_read_caps_immediate_drain_to_configured_read_size() -> None:
+    worker, serial, errors = make_worker(read_size=3)
+    delivered: list[bytes] = []
+    all_delivered = threading.Event()
+
+    def on_data(data: bytes) -> None:
+        delivered.append(data)
+        if sum(map(len, delivered)) == 4:
+            all_delivered.set()
+
+    open_worker(worker, errors, on_data)
+    serial.read_items.put(b"abcd")
+
+    try:
+        assert all_delivered.wait(timeout=1)
+        assert delivered == [b"abc", b"d"]
+        assert serial.read_sizes[:3] == [1, 2, 1]
+    finally:
+        worker.close()
+
+
+def test_single_byte_is_delivered_before_the_next_blocking_read() -> None:
+    worker, serial, errors = make_worker(read_size=4096)
+    delivered: list[bytes] = []
+    read_sizes_at_callback: list[list[int]] = []
+    delivered_event = threading.Event()
+
+    def on_data(data: bytes) -> None:
+        delivered.append(data)
+        read_sizes_at_callback.append(serial.read_sizes.copy())
+        delivered_event.set()
+
+    open_worker(worker, errors, on_data)
+    serial.read_items.put(b"x")
+
+    try:
+        assert delivered_event.wait(timeout=1)
+        assert delivered == [b"x"]
+        assert read_sizes_at_callback == [[1]]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("read_size", [0, -1])
+def test_read_size_must_be_positive(read_size: int) -> None:
+    with pytest.raises(ValueError, match="read_size must be positive"):
+        SerialWorker(read_size=read_size)
 
 
 def test_open_failure_reports_error_and_starts_no_read_thread() -> None:
