@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller onedir definition for the Serial Telnet Bridge."""
 
+import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(SPECPATH).resolve().parent
@@ -8,6 +9,9 @@ SRC_ROOT = PROJECT_ROOT / "src"
 PACKAGE_ROOT = SRC_ROOT / "serial_telnet_bridge"
 ICON_FILE = PROJECT_ROOT / "assets" / "app.ico"
 VERSION_FILE = PROJECT_ROOT / "packaging" / "version_info.txt"
+
+sys.path.insert(0, str(PROJECT_ROOT))
+from build_support.pyinstaller_qt_filter import filter_qt_toc_entries
 
 # PyInstaller's built-in PySide6 hooks collect the Qt modules and platform
 # plugin required by the imports in the application.  Do not collect the
@@ -38,21 +42,11 @@ analysis = Analysis(
     ],
     noarchive=False,
 )
-# These libraries are optional Qt modules pulled in by the generic PySide6
-# hooks, but no application code imports them.  Filter both their Python
-# bindings and native libraries from the onedir collection.
-_optional_qt = (
-    "QtQuick",
-    "QtQml",
-    "QtPdf",
-    "QtOpenGL",
-    "QtSvg",
-    "QtVirtualKeyboard",
-)
-filtered_binaries = [
-    item for item in analysis.binaries
-    if not any(token in Path(item[0]).name for token in _optional_qt)
-]
+# PySide6's generic hooks may still collect optional native libraries, plugins,
+# and data directories after module-graph exclusions. Apply the shared,
+# regression-tested filter to both PyInstaller TOC collections.
+filtered_binaries = filter_qt_toc_entries(analysis.binaries)
+filtered_datas = filter_qt_toc_entries(analysis.datas)
 pyz = PYZ(analysis.pure)
 exe_options = {"icon": str(ICON_FILE)} if ICON_FILE.is_file() else {}
 exe = EXE(
@@ -73,7 +67,7 @@ coll = COLLECT(
     exe,
     filtered_binaries,
     analysis.zipfiles,
-    analysis.datas,
+    filtered_datas,
     strip=False,
     upx=True,
     upx_exclude=[],
