@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 
 import pytest
+import telnetlib3
 
 from serial_telnet_bridge.models import TelnetConfig
 from serial_telnet_bridge.telnet_server import TelnetServer
@@ -15,6 +16,10 @@ from serial_telnet_bridge.telnet_server import TelnetServer
 IAC = b"\xff"
 DO = b"\xfd"
 WONT = b"\xfc"
+
+
+def test_telnet_library_is_available() -> None:
+    assert tuple(map(int, telnetlib3.__version__.split(".")[:2])) >= (4, 0)
 
 
 class CallbackRecorder:
