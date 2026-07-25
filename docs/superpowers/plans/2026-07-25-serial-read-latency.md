@@ -138,4 +138,3 @@ Expected: average is below 20 ms, compared with the previous 110.54 ms.
 - [ ] **Step 2: Report exact samples and preserve hardware state**
 
 Close the Telnet client, server, and COM12 in finally blocks. Report average, individual samples, response sizes, and any errors.
-

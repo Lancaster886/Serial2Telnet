@@ -38,4 +38,3 @@ pyserial 提供 in_waiting 属性。测试替身也必须模拟该属性，返�
 - 测试只有首字节时不会进行无意义的第二次读取。
 - 运行 SerialWorker、Controller 和全量回归测试。
 - 在 COM12 115200 8N1 上重新测量空回车的完整 Telnet 往返延迟，目标从约 110 ms 降至明显低于 20 ms。
-
