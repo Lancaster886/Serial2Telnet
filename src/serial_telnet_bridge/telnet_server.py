@@ -75,6 +75,8 @@ class _ClientSession:
                 normalized = self._input_normalizer.feed(chunk)
                 if normalized:
                     self._on_data(normalized)
+        except (ConnectionError, OSError):
+            return
         finally:
             self.close()
             sender = self._sender_task

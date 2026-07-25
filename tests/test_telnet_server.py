@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import struct
 import threading
 import time
 from collections.abc import Callable
@@ -179,6 +180,30 @@ def test_one_client_disconnect_does_not_stop_other_client() -> None:
         assert server.is_listening
     finally:
         second.close()
+        server.stop()
+
+
+def test_client_reset_does_not_leave_an_unhandled_task_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, recorder = _start_real_server()
+    reset_client = _connect(server)
+    healthy_client = _connect(server)
+    try:
+        _complete_basic_telnet_negotiation(reset_client)
+        _complete_basic_telnet_negotiation(healthy_client)
+        assert _wait_until(lambda: recorder.counts[-1:] == [2])
+
+        caplog.set_level("ERROR", logger="asyncio")
+        reset_client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        reset_client.close()
+
+        assert _wait_until(lambda: recorder.counts[-1:] == [1])
+        server.broadcast(b"survivor")
+        assert b"survivor" in _recv_until_contains(healthy_client, b"survivor")
+        assert "Task exception was never retrieved" not in caplog.text
+    finally:
+        healthy_client.close()
         server.stop()
 
 
