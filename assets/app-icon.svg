@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="background" x1="176" y1="132" x2="854" y2="900" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EAF5FF"/>
+    </linearGradient>
+    <linearGradient id="connector" x1="138" y1="352" x2="470" y2="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1D78BA"/>
+      <stop offset="1" stop-color="#12578E"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Light app tile with transparent outer corners. -->
+  <rect x="72" y="72" width="880" height="880" rx="220"
+        fill="url(#background)" stroke="#D6EAF9" stroke-width="16"/>
+
+  <!-- Bridge cable and its two network branches. -->
+  <path d="M448 512 C526 512 566 512 648 512"
+        fill="none" stroke="#4CA6E8" stroke-width="52" stroke-linecap="round"/>
+  <path d="M718 486 L818 390 M718 538 L818 634"
+        fill="none" stroke="#4CA6E8" stroke-width="34" stroke-linecap="round"/>
+
+  <!-- Network hub and endpoints. -->
+  <circle cx="700" cy="512" r="70" fill="#2878D0"/>
+  <circle cx="700" cy="512" r="28" fill="#F7FBFF"/>
+  <circle cx="844" cy="364" r="58" fill="#4CA6E8"/>
+  <circle cx="844" cy="364" r="22" fill="#F7FBFF"/>
+  <circle cx="844" cy="660" r="58" fill="#4CA6E8"/>
+  <circle cx="844" cy="660" r="22" fill="#F7FBFF"/>
+
+  <!-- Simplified serial connector. -->
+  <path d="M169 344 H389 C420 344 441 362 448 391 L486 631
+           C492 669 468 692 432 692 H126 C90 692 66 669 72 631
+           L110 391 C117 362 138 344 169 344 Z"
+        fill="url(#connector)"/>
+  <path d="M177 408 H374 C393 408 406 419 410 437 L433 590
+           C437 611 424 624 402 624 H149 C127 624 114 611 118 590
+           L141 437 C145 419 158 408 177 408 Z"
+        fill="#F7FBFF" stroke="#9EC9E9" stroke-width="12"/>
+
+  <!-- Connector pins, deliberately oversized for 16 px readability. -->
+  <g fill="#1769AA">
+    <circle cx="199" cy="482" r="18"/>
+    <circle cx="276" cy="482" r="18"/>
+    <circle cx="353" cy="482" r="18"/>
+    <circle cx="181" cy="558" r="18"/>
+    <circle cx="276" cy="558" r="18"/>
+    <circle cx="371" cy="558" r="18"/>
+  </g>
+</svg>
