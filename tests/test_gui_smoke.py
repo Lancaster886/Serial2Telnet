@@ -8,13 +8,12 @@ from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from serial_telnet_bridge.bridge_page import BridgePage
 from serial_telnet_bridge.main_window import MainWindow
 from serial_telnet_bridge.models import ServiceState
-from serial_telnet_bridge.save_dialog import TerminalSaveDialog
 
 
 class FakeController(QObject):
@@ -238,28 +237,6 @@ def test_save_button_writes_utf8_using_real_dialog(qtbot, tmp_path: Path) -> Non
     window.save_button.click()
 
     assert destination.read_text(encoding="utf-8") == "串口输出"
-
-
-def test_paste_address_and_enter_navigates_without_saving(qtbot, tmp_path: Path) -> None:
-    page, _, _ = make_window(qtbot)
-    folder = tmp_path / "串口 日志"
-    folder.mkdir()
-    dialog = TerminalSaveDialog(page, str(tmp_path), "terminal.txt")
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitExposed(dialog)
-    qtbot.keyClick(dialog, Qt.Key.Key_L, Qt.KeyboardModifier.ControlModifier)
-    QApplication.clipboard().setText(f'"{folder}"')
-    qtbot.keyClick(dialog.address, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
-    qtbot.keyClick(dialog.address, Qt.Key.Key_Return)
-    assert dialog.isVisible() and Path(dialog.directory().absolutePath()) == folder
-    assert Path(dialog.selectedFiles()[0]) == folder / "terminal.txt"
-    dialog.address.setText(str(folder / "不存在"))
-    qtbot.keyClick(dialog.address, Qt.Key.Key_Return)
-    assert dialog.feedback.isVisible() and Path(dialog.directory().absolutePath()) == folder
-    dialog.address.setText(str(tmp_path / "输出.txt"))
-    qtbot.keyClick(dialog.address, Qt.Key.Key_Return)
-    assert dialog.isVisible() and Path(dialog.selectedFiles()[0]) == tmp_path / "输出.txt"
 
 
 def test_close_requests_async_stop_and_closes_after_stop_finished(qtbot) -> None:

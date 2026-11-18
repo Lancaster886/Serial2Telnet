@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGroupBox,
@@ -35,7 +36,6 @@ from .models import (
     TelnetConfig,
     validate_bridge_config,
 )
-from .save_dialog import TerminalSaveDialog
 
 PortEnumerator = Callable[[], Iterable[Any]]
 
@@ -502,11 +502,12 @@ class BridgePage(QWidget):
             QStandardPaths.StandardLocation.DocumentsLocation
         )
         port = Path(self.port_combo.currentData() or "").name
-        dialog = TerminalSaveDialog(
-            self,
-            documents if Path(documents).is_dir() else str(Path.home()),
-            f"terminal-{port}.txt" if port else "terminal.txt",
-        )
+        dialog = QFileDialog(self, "保存终端文本")
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setNameFilters(["文本文件 (*.txt)", "所有文件 (*)"])
+        dialog.setDefaultSuffix("txt")
+        dialog.setDirectory(documents if Path(documents).is_dir() else str(Path.home()))
+        dialog.selectFile(f"terminal-{port}.txt" if port else "terminal.txt")
         accepted = dialog.exec()
         files = dialog.selectedFiles()
         dialog.deleteLater()
