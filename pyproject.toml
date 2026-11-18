@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "serial-telnet-bridge"
-version = "0.2.1"
+version = "0.3.0"
 description = "A desktop bridge between serial devices and Telnet clients."
 requires-python = ">=3.11"
 dependencies = [
