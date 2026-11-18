@@ -35,20 +35,12 @@ class AppSettings:
         """Persist plain bridge field values without retaining UI objects."""
         for field, (key, _default, _value_type) in self._BRIDGE_FIELDS.items():
             self._settings.setValue(key, values[field])
-        self._settings.sync()
 
-    def load_ui_values(self) -> dict[str, object]:
-        """Return UI preferences, including raw window geometry bytes."""
-        geometry = self._settings.value("window/geometry", b"")
-        return {
-            "auto_scroll": self._read_bool("ui/auto_scroll", True),
-            "geometry": bytes(geometry),
-        }
+    def load_geometry(self) -> bytes:
+        return bytes(self._settings.value("window/geometry", b""))
 
-    def save_ui_values(self, values: Mapping[str, object]) -> None:
-        """Persist plain UI values without retaining widget references."""
-        self._settings.setValue("ui/auto_scroll", bool(values["auto_scroll"]))
-        self._settings.setValue("window/geometry", bytes(values["geometry"]))
+    def save_geometry(self, geometry: bytes) -> None:
+        self._settings.setValue("window/geometry", geometry)
         self._settings.sync()
 
     def _read_bool(self, key: str, default: bool) -> bool:
@@ -56,3 +48,31 @@ class AppSettings:
         if isinstance(value, str):
             return value.strip().lower() in {"1", "true", "yes", "on"}
         return bool(value)
+
+    def load_profiles(self) -> list[dict[str, object]]:
+        count = self._settings.beginReadArray("bridges")
+        try:
+            profiles = []
+            for index in range(count):
+                self._settings.setArrayIndex(index)
+                profiles.append({
+                    **self.load_bridge_values(),
+                    "auto_scroll": self._read_bool("auto_scroll", True),
+                })
+        finally:
+            self._settings.endArray()
+        # On first launch after an upgrade, use the previous single-bridge settings.
+        return profiles or [{
+            **self.load_bridge_values(), "auto_scroll": self._read_bool("ui/auto_scroll", True)
+        }]
+
+    def save_profiles(self, profiles: list[dict[str, object]]) -> None:
+        self._settings.beginWriteArray("bridges", len(profiles))
+        try:
+            for index, values in enumerate(profiles):
+                self._settings.setArrayIndex(index)
+                self.save_bridge_values(values)
+                self._settings.setValue("auto_scroll", values["auto_scroll"])
+        finally:
+            self._settings.endArray()
+        self._settings.sync()

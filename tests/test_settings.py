@@ -30,7 +30,8 @@ def test_app_settings_loads_bridge_and_ui_defaults(ini_settings: QSettings) -> N
         "telnet_host": "127.0.0.1",
         "telnet_port": 7000,
     }
-    assert settings.load_ui_values() == {"auto_scroll": True, "geometry": b""}
+    assert settings.load_profiles()[0]["auto_scroll"] is True
+    assert settings.load_geometry() == b""
 
 
 def test_app_settings_round_trips_simple_bridge_values(ini_settings: QSettings) -> None:
@@ -66,13 +67,16 @@ def test_app_settings_parses_boolean_and_preserves_raw_geometry(ini_settings: QS
     geometry = b"\x00window\xffgeometry"
 
     ini_settings.setValue("ui/auto_scroll", "false")
-    settings.save_ui_values({"auto_scroll": True, "geometry": geometry})
-
-    assert settings.load_ui_values() == {"auto_scroll": True, "geometry": geometry}
-
-    ini_settings.setValue("ui/auto_scroll", "false")
-    assert settings.load_ui_values()["auto_scroll"] is False
-    assert ini_settings.value("window/geometry") == geometry
+    ini_settings.setValue("serial/port", "COM9")
+    settings.save_geometry(geometry)
+    first, = settings.load_profiles()
+    assert first["auto_scroll"] is False and first["serial_port"] == "COM9"
+    second = {**first, "serial_port": "COM8", "telnet_port": 2323, "auto_scroll": True}
+    settings.save_profiles([first, second])
+    assert settings.load_profiles() == [first, second]
+    settings.save_profiles([second])
+    assert settings.load_profiles() == [second]
+    assert settings.load_geometry() == geometry
 
 
 def test_resource_path_uses_the_package_directory_in_source_form(

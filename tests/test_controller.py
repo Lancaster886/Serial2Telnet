@@ -1009,3 +1009,39 @@ def test_loopback_two_clients_bridge_broadcast_disconnect_and_stop(
             first_client.close()
         if second_client is not None:
             second_client.close()
+
+
+def test_simultaneous_bridges_route_only_to_their_own_device_and_client(qtbot) -> None:
+    left, right = FakeSerialWorker([]), FakeSerialWorker([])
+    left_server, right_server = TelnetServer(), TelnetServer()
+    a = BridgeController(lambda: left, lambda: left_server)
+    b = BridgeController(lambda: right, lambda: right_server)
+    counts_a, counts_b = [], []
+    a.client_count_changed.connect(counts_a.append)
+    b.client_count_changed.connect(counts_b.append)
+    try:
+        a.start(loopback_config())
+        b.start(loopback_config())
+        with (
+            socket.create_connection(left_server.bound_address, timeout=2) as ca,
+            socket.create_connection(right_server.bound_address, timeout=2) as cb,
+        ):
+            complete_telnet_negotiation(ca)
+            complete_telnet_negotiation(cb)
+            qtbot.waitUntil(lambda: counts_a == counts_b == [1])
+            ca.sendall(b"A")
+            cb.sendall(b"B")
+            qtbot.waitUntil(lambda: "serial.write:b'A'" in left.events)
+            qtbot.waitUntil(lambda: "serial.write:b'B'" in right.events)
+            assert "serial.write:b'A'" not in right.events
+            assert "serial.write:b'B'" not in left.events
+            left.emit_data(b"1")
+            right.emit_data(b"2")
+            assert recv_exact(ca, 1) == b"1" and recv_exact(cb, 1) == b"2"
+            stop_and_wait(qtbot, a)
+            right.emit_data(b"3")
+            assert recv_exact(cb, 1) == b"3"
+    finally:
+        for controller in (a, b):
+            if controller.state is ServiceState.RUNNING:
+                stop_and_wait(qtbot, controller)

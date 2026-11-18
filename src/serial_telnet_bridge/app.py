@@ -10,7 +10,6 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 from serial.tools import list_ports
 
-from .controller import BridgeController
 from .logging_config import configure_logging
 from .main_window import MainWindow
 from .resources import resource_path
@@ -37,9 +36,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Configure services, show the main window, and enter the Qt event loop."""
     app = create_application(argv)
     log_directory = configure_logging()
-    controller = BridgeController()
     window = MainWindow(
-        controller=controller,
         settings_store=AppSettings(),
         list_ports=list_ports.comports,
         log_directory=log_directory,

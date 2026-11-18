@@ -8,11 +8,13 @@ from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtWidgets import QApplication, QFileDialog
 
+from serial_telnet_bridge.bridge_page import BridgePage
 from serial_telnet_bridge.main_window import MainWindow
 from serial_telnet_bridge.models import ServiceState
+from serial_telnet_bridge.save_dialog import TerminalSaveDialog
 
 
 class FakeController(QObject):
@@ -62,20 +64,20 @@ class FakeSettings:
         self.ui = {"auto_scroll": True, "geometry": b""}
         if ui:
             self.ui.update(ui)
-        self.saved_bridge: dict[str, object] | None = None
-        self.saved_ui: dict[str, object] | None = None
+        self.saved_profiles: list[dict[str, object]] = []
+        self.saved_geometry = b""
 
-    def load_bridge_values(self) -> dict[str, object]:
-        return dict(self.bridge)
+    def load_profiles(self) -> list[dict[str, object]]:
+        return self.saved_profiles or [{**self.bridge, "auto_scroll": self.ui["auto_scroll"]}]
 
-    def save_bridge_values(self, values: dict[str, object]) -> None:
-        self.saved_bridge = dict(values)
+    def save_profiles(self, values: list[dict[str, object]]) -> None:
+        self.saved_profiles = values
 
-    def load_ui_values(self) -> dict[str, object]:
-        return dict(self.ui)
+    def load_geometry(self) -> bytes:
+        return self.saved_geometry
 
-    def save_ui_values(self, values: dict[str, object]) -> None:
-        self.saved_ui = dict(values)
+    def save_geometry(self, geometry: bytes) -> None:
+        self.saved_geometry = geometry
 
 
 def make_window(
@@ -83,17 +85,17 @@ def make_window(
     *,
     ports: list[object] | None = None,
     settings: FakeSettings | None = None,
-) -> tuple[MainWindow, FakeController, FakeSettings]:
-    controller = FakeController()
+) -> tuple[BridgePage, FakeController, FakeSettings]:
     settings_store = settings or FakeSettings()
     window = MainWindow(
-        controller=controller,
+        controller_factory=FakeController,
         settings_store=settings_store,
         list_ports=lambda: list(ports or []),
         log_directory=Path.cwd(),
     )
     qtbot.addWidget(window)
-    return window, controller, settings_store
+    page = window.tabs.currentWidget()
+    return page, page.controller, settings_store
 
 
 def test_no_serial_ports_is_safe_and_defaults_are_restored(qtbot) -> None:
@@ -110,8 +112,8 @@ def test_no_serial_ports_is_safe_and_defaults_are_restored(qtbot) -> None:
     assert window.host_edit.text() == "127.0.0.1"
     assert window.telnet_port_spin.value() == 7000
     assert window.terminal.document().maximumBlockCount() == 50_000
-    assert window.minimumWidth() >= 900
-    assert window.minimumHeight() >= 560
+    assert window.window().minimumWidth() >= 900
+    assert window.window().minimumHeight() >= 560
 
     window.start_stop_button.click()
     assert controller.start_calls == []
@@ -221,36 +223,111 @@ def test_wildcard_host_command_is_read_only_and_copies_to_clipboard(qtbot) -> No
     assert window.clipboard().text() == "telnet <本机IP> 7001"
 
 
-def test_save_terminal_uses_utf8_and_file_dialog(qtbot, monkeypatch, tmp_path: Path) -> None:
+def test_save_button_writes_utf8_using_real_dialog(qtbot, tmp_path: Path) -> None:
     window, controller, _settings = make_window(qtbot)
     controller.serial_data.emit("串口输出".encode())
-    destination = tmp_path / "terminal.txt"
-    monkeypatch.setattr(
-        QFileDialog,
-        "getSaveFileName",
-        lambda *_args, **_kwargs: (str(destination), "Text files (*.txt)"),
-    )
+    destination = tmp_path / "串口输出.txt"
 
-    window.save_terminal()
+    def select_destination():
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, QFileDialog)
+        dialog.selectFile(str(destination.with_suffix("")))
+        dialog.accept()
+
+    QTimer.singleShot(0, select_destination)
+    window.save_button.click()
 
     assert destination.read_text(encoding="utf-8") == "串口输出"
 
 
+def test_paste_address_and_enter_navigates_without_saving(qtbot, tmp_path: Path) -> None:
+    page, _, _ = make_window(qtbot)
+    folder = tmp_path / "串口 日志"
+    folder.mkdir()
+    dialog = TerminalSaveDialog(page, str(tmp_path), "terminal.txt")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    qtbot.keyClick(dialog, Qt.Key.Key_L, Qt.KeyboardModifier.ControlModifier)
+    QApplication.clipboard().setText(f'"{folder}"')
+    qtbot.keyClick(dialog.address, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+    qtbot.keyClick(dialog.address, Qt.Key.Key_Return)
+    assert dialog.isVisible() and Path(dialog.directory().absolutePath()) == folder
+    assert Path(dialog.selectedFiles()[0]) == folder / "terminal.txt"
+    dialog.address.setText(str(folder / "不存在"))
+    qtbot.keyClick(dialog.address, Qt.Key.Key_Return)
+    assert dialog.feedback.isVisible() and Path(dialog.directory().absolutePath()) == folder
+    dialog.address.setText(str(tmp_path / "输出.txt"))
+    qtbot.keyClick(dialog.address, Qt.Key.Key_Return)
+    assert dialog.isVisible() and Path(dialog.selectedFiles()[0]) == tmp_path / "输出.txt"
+
+
 def test_close_requests_async_stop_and_closes_after_stop_finished(qtbot) -> None:
-    window, controller, settings = make_window(qtbot)
+    page, controller, settings = make_window(qtbot)
+    window = page.window()
     window.show()
     controller.set_state(ServiceState.RUNNING, "运行中")
+    window.add_button.click()
+    second = window.tabs.currentWidget().controller
+    second.set_state(ServiceState.RUNNING, "运行中")
 
     window.close()
 
     assert window.isVisible()
     assert controller.stop_calls == 1
-    assert settings.saved_bridge is not None
-    assert settings.saved_ui is not None
+    assert second.stop_calls == 1
+    assert len(settings.saved_profiles) == 2
+    assert settings.saved_geometry
 
     controller.state = ServiceState.STOPPED
     controller.stop_finished.emit()
+    QApplication.processEvents()
+    assert window.isVisible()
+    second.set_state(ServiceState.STOPPED)
+    second.stop_finished.emit()
     qtbot.waitUntil(lambda: not window.isVisible())
+
+
+def test_tabs_start_independently_and_close_only_after_releasing_resources(qtbot) -> None:
+    first, a, settings = make_window(
+        qtbot, ports=[SimpleNamespace(device=p) for p in ("COM3", "COM4")]
+    )
+    window = first.window()
+    first.start_stop_button.click()
+    a.set_state(ServiceState.RUNNING)
+    window.add_button.click()
+    second = window.tabs.currentWidget()
+    b = second.controller
+    assert second.port_combo.currentData() == "COM4"
+    assert second.telnet_port_spin.value() == 7001
+
+    second.port_combo.setCurrentIndex(0)
+    second.start_stop_button.click()
+    assert "COM3" in second.status_label.text() and not b.start_calls
+    second.port_combo.setCurrentIndex(1)
+    second.host_edit.setText("0.0.0.0")
+    second.telnet_port_spin.setValue(7000)
+    second.start_stop_button.click()
+    assert "7000" in second.status_label.text() and not b.start_calls
+
+    second.telnet_port_spin.setValue(7001)
+    second.start_stop_button.click()
+    assert a.start_calls[0].serial.port == "COM3" and b.start_calls[0].serial.port == "COM4"
+    b.set_state(ServiceState.RUNNING)
+    a.serial_data.emit(b"first")
+    b.serial_data.emit(b"second")
+    a.client_count_changed.emit(2)
+    assert first.terminal.toPlainText() == "first" and second.terminal.toPlainText() == "second"
+    assert first.clients_label.text().endswith("2") and second.clients_label.text().endswith("0")
+    window.tabs.tabCloseRequested.emit(0)
+    assert window.tabs.count() == 2 and a.stop_calls == 1 and b.stop_calls == 0
+    a.set_state(ServiceState.STOPPED)
+    a.stop_finished.emit()
+    assert window.tabs.count() == 1 and window.tabs.currentWidget() is second
+    assert [profile["serial_port"] for profile in settings.saved_profiles] == ["COM4"]
+    b.serial_data.emit(b"!")
+    assert second.terminal.toPlainText() == "second!"
+    b.set_state(ServiceState.STOPPED)
 
 
 def test_status_and_runtime_controls_follow_controller_signals(qtbot) -> None:
