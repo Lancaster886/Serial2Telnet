@@ -10,6 +10,7 @@
 - Telnet 客户端常见的 `CRLF` 或标准 `CR NUL` 回车序列会在写入串口前归一为单个 `CR`，避免开发板 shell 将一次回车执行两次。
 - 界面显示串口输出、收发字节数、客户端数量和当前连接命令；支持复制命令、保存终端文本、自动滚动和打开日志目录。
 - 服务停止采用后台清理，避免在界面线程中等待网络或串口 I/O。
+- 内置本地 MCP 服务：AI 按 COM 口加入已启动的桥接，执行命令并等待回复、增量读取历史、按提示自动回复；你通过 Telnet 同步观察。
 
 ## 界面与使用方式
 
@@ -55,6 +56,35 @@ python -m pytest
 python -m ruff check src tests main.py
 ```
 
+## AI / MCP 接入
+
+程序启动时默认同时提供 **Streamable HTTP MCP** 服务：
+
+```text
+http://127.0.0.1:8765/mcp
+```
+
+在 AI 客户端中添加该 URL 的远程/HTTP MCP 服务即可。这里的“远程”是客户端对 HTTP 连接的称呼，服务仅监听本机回环地址。底部状态栏显示实际地址或启动错误；MCP 端口被占用不会影响 Telnet 桥接。
+
+使用顺序：
+
+1. 在界面选择 COM 口、配置串口参数并启动桥接。
+2. 使用 Telnet 连接该桥接，观察设备输出。
+3. 告诉 AI：“设备在 COM3，请使用串口 MCP 检查……”。AI 使用 `serial_list`、`serial_attach` 加入该桥接，串口不会被重新打开。
+4. AI 用 `serial_execute` 发送并等待回复，用 `serial_read` 读取历史或等待事件。
+5. AI 调用 `serial_detach` 成功并明确告知停止操作后，你再进行输入。退出 AI 会话不会关闭串口或 Telnet。
+
+更改 MCP 端口或禁用 MCP：
+
+```powershell
+python main.py --mcp-port 8766
+python main.py --no-mcp
+```
+
+打包后的 exe 也接受相同参数。MCP 与 Telnet 使用不同监听端口。
+
+六个工具、参数、完整交互示例及完成判定见 [MCP 使用说明](docs/mcp.md)。
+
 ## Telnet 客户端与防火墙
 
 在服务所在电脑上，可使用 Windows Telnet Client：
@@ -91,9 +121,9 @@ packaging\build_windows.bat
 
 ## 已知限制
 
-- 只提供 Telnet，不提供 TLS、认证、Web 管理、数据库或裸 TCP 模式。
+- 设备终端转发使用 Telnet；另提供仅本机访问的 MCP HTTP 服务。不提供 TLS、认证、Web 管理、数据库或裸 TCP 转发模式。
 - 多个客户端均可写入串口，不做控制权仲裁；并发输入可能在设备侧交错。
-- 不自动修正设备的行结束符、不回显、不补历史数据，也不承诺无限自动重连。
+- 不自动修正设备的行结束符、不回显、不向 Telnet 补历史数据，也不承诺无限自动重连。MCP 保留每次桥接运行的最近 1 MiB 原始 RX 历史，溢出会报告丢失字节数。
 - Telnet 是明文协议。不要在不可信网络中暴露设备控制端口。
 - 本程序不是二进制终端或串口抓包器；界面文本展示可能无法保留非 UTF-8 字节的可视形式。
 

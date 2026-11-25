@@ -19,7 +19,7 @@ if errorlevel 1 (
     goto :error
 )
 
-python -c "import PyInstaller, PySide6, serial" >nul 2>&1
+python -c "import PyInstaller, PySide6, serial, telnetlib3, mcp, uvicorn, regex" >nul 2>&1
 if errorlevel 1 (
     echo Required build dependencies are missing.
     set "INSTALL_DEPS="
