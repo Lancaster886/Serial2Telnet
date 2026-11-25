@@ -53,6 +53,7 @@ class SerialWorker:
         """Open ``config`` and start the background block-reading thread."""
         serial_kwargs = config.to_serial_kwargs()
         serial_kwargs["timeout"] = self._read_timeout
+        serial_kwargs["write_timeout"] = 2.0
         try:
             with self._lifecycle_lock:
                 with self._state_lock:

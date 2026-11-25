@@ -16,6 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from serial_telnet_bridge.controller import BridgeController
 from serial_telnet_bridge.models import BridgeConfig, SerialConfig, ServiceState, TelnetConfig
+from serial_telnet_bridge.sessions import SessionHub
 from serial_telnet_bridge.telnet_server import TelnetServer
 
 
@@ -214,6 +215,50 @@ def make_controller(
 def stop_and_wait(qtbot: Any, controller: BridgeController) -> None:
     with qtbot.waitSignal(controller.stop_finished, timeout=2000):
         controller.request_stop()
+
+
+def test_mcp_shares_rx_tx_and_keeps_telnet_alive_after_detach(qtbot, config):
+    events = []
+    serial = FakeSerialWorker(events, open_data=b"boot\n")
+    server = FakeTelnetServer(events)
+    hub = SessionHub()
+    controller = BridgeController(lambda: serial, lambda: server, session_hub=hub)
+    controller.start(config)
+    try:
+        session = hub.attach("COM7")["session_id"]
+        assert hub.read(session, tail_lines=1)["output"] == "boot\n"
+        serial.emit_data(b"ready>")
+        assert hub.read(session)["output"] == "ready>"
+        assert "telnet.broadcast:b'ready>'" in events
+        assert hub.send(session, "help", newline="cr")["bytes_written"] == 5
+        assert "serial.write:b'help\\r'" in events
+        assert controller._tx_bytes == 5
+        hub.detach(session)
+        assert serial.is_open
+        assert server.is_listening
+        server.emit_client_data(b"human\r")
+        assert "serial.write:b'human\\r'" in events
+    finally:
+        stop_and_wait(qtbot, controller)
+
+
+def test_old_mcp_session_cannot_write_after_bridge_restart(qtbot, config):
+    events = []
+    serial = FakeSerialWorker(events)
+    server = FakeTelnetServer(events)
+    hub = SessionHub()
+    controller = BridgeController(lambda: serial, lambda: server, session_hub=hub)
+    controller.start(config)
+    old = hub.attach("COM7")["session_id"]
+    stop_and_wait(qtbot, controller)
+    controller.start(config)
+    try:
+        assert hub.send(old, "wrong")["completion_reason"] == "disconnected"
+        new = hub.attach("COM7")["session_id"]
+        assert hub.send(new, "right")["bytes_written"] == 5
+        assert not any("wrong" in event for event in events)
+    finally:
+        stop_and_wait(qtbot, controller)
 
 
 def loopback_config(port: int = 0) -> BridgeConfig:
