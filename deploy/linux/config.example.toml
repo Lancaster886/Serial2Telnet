@@ -1,0 +1,62 @@
+[service]
+state_directory = "/var/lib/serial-telnet-bridge"
+reconnect_seconds = 5
+
+[mcp]
+host = "0.0.0.0"
+port = 8765
+token_env = "STB_MCP_TOKEN"
+# Add the actual server LAN IP or DNS name used by MCP clients.
+allowed_hosts = ["127.0.0.1", "localhost"]
+
+# Replace these examples with the actual device nodes created by your CH348 driver.
+[[bridges]]
+device = "/dev/ttyCH9344USB0"
+baudrate = 115200
+telnet_host = "0.0.0.0"
+telnet_port = 11023
+
+[[bridges]]
+device = "/dev/ttyCH9344USB1"
+telnet_host = "0.0.0.0"
+telnet_port = 11024
+
+[[bridges]]
+device = "/dev/ttyCH9344USB2"
+telnet_host = "0.0.0.0"
+telnet_port = 11025
+
+[[bridges]]
+device = "/dev/ttyCH9344USB3"
+telnet_host = "0.0.0.0"
+telnet_port = 11026
+
+[[bridges]]
+device = "/dev/ttyCH9344USB4"
+telnet_host = "0.0.0.0"
+telnet_port = 11027
+
+[[bridges]]
+device = "/dev/ttyCH9344USB5"
+telnet_host = "0.0.0.0"
+telnet_port = 11028
+
+[[bridges]]
+device = "/dev/ttyCH9344USB6"
+telnet_host = "0.0.0.0"
+telnet_port = 11029
+
+[[bridges]]
+device = "/dev/ttyCH9344USB7"
+telnet_host = "0.0.0.0"
+telnet_port = 11030
+
+[[webdav]]
+url = "http://dav.jttxc.cn:55544"
+username = "franwell"
+password_env = "STB_DAV_PRIMARY_PASSWORD"
+
+[[webdav]]
+url = "http://dav.relwl.com"
+username = "franwell"
+password_env = "STB_DAV_BACKUP_PASSWORD"

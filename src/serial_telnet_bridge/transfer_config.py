@@ -3,8 +3,6 @@
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QSettings, QStandardPaths
-
 
 @dataclass(frozen=True)
 class DavEndpoint:
@@ -23,6 +21,8 @@ class DavEndpoint:
 
 
 def store():
+    from PySide6.QtCore import QSettings
+
     return QSettings("SerialTelnetBridge", "串口 Telnet 桥接器")
 
 
@@ -43,6 +43,8 @@ def load_endpoints(settings=None):
 
 
 def save_endpoints(endpoints, settings=None):
+    from PySide6.QtCore import QSettings
+
     if len(endpoints) > 2:
         raise ValueError("最多配置两个 WebDAV 服务")
     for endpoint in endpoints:
@@ -60,6 +62,8 @@ def save_endpoints(endpoints, settings=None):
 
 def transfer_directory():
     from pathlib import Path
+
+    from PySide6.QtCore import QStandardPaths
 
     base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
     path = Path(base) / "SerialTelnetBridge" / "transfers"

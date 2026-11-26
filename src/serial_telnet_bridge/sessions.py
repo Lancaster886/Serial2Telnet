@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import os
 import shlex
 import threading
 import time
@@ -18,6 +19,11 @@ from .terminal_text import readable_page
 
 NEWLINES = {"none": b"", "cr": b"\r", "lf": b"\n", "crlf": b"\r\n"}
 ENCODINGS = {"utf-8", "ascii", "latin-1", "gbk", "gb18030"}
+
+
+def port_key(port: str) -> str:
+    """Windows COM names are case-insensitive; Linux device paths are not."""
+    return port.casefold() if regex.fullmatch(r"(?i)COM[0-9]+", port) else os.path.normcase(port)
 
 
 class Channel:
@@ -106,7 +112,7 @@ class SessionHub:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Session service is stopped")
-            key = config.serial.port.casefold()
+            key = port_key(config.serial.port)
             previous = self._channels.get(key)
             if previous:
                 previous.set_state("disconnected")
@@ -124,7 +130,7 @@ class SessionHub:
         with self._lock:
             if self._closed or not self._accepting:
                 raise RuntimeError("Session service is stopped")
-            channel = self._channels.get(port.casefold())
+            channel = self._channels.get(port_key(port))
             if channel is None:
                 raise ValueError(f"No bridge for {port}; start it in the desktop application")
             with channel.condition:

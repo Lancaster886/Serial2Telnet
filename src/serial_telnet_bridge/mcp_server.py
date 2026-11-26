@@ -61,11 +61,15 @@ async def _call(function: Callable, *args, **kwargs) -> dict:
         raise
 
 
-def create_mcp(hub: SessionHub, port_enumerator: Callable = list_ports.comports) -> FastMCP:
+def create_mcp(
+    hub: SessionHub, port_enumerator: Callable = list_ports.comports,
+    transfer_service: TransferService | None = None,
+) -> FastMCP:
     server = FastMCP(
         "Serial Telnet Bridge",
         instructions=(
-            "Ask the user which COM port to operate. Attach only to that running bridge. "
+            "Ask the user which serial port (COM or /dev path) to operate. "
+            "Attach only to that running bridge. "
             "The user observes through Telnet and only types after you explicitly stop. "
             "Read output between calls; execute sends once and waits. Idle or a matched "
             "prompt does not prove command success. Never automatically retry a timed-out "
@@ -221,7 +225,7 @@ def create_mcp(hub: SessionHub, port_enumerator: Callable = list_ports.comports)
         """
         return await asyncio.to_thread(hub.detach, session_id)
 
-    transfers = TransferService(hub)
+    transfers = transfer_service if transfer_service is not None else TransferService(hub)
     return server
 
 
@@ -242,12 +246,15 @@ class McpService:
         self, hub: SessionHub, port: int = 8765,
         port_enumerator: Callable = list_ports.comports,
         host: str = "127.0.0.1", token: str = "",
+        transfer_service: TransferService | None = None,
+        allowed_hosts: tuple[str, ...] = (),
     ):
         self.hub = hub
         self.port = port
         self.host = host
         self.token = token
-        self.mcp = create_mcp(hub, port_enumerator)
+        self.mcp = create_mcp(hub, port_enumerator, transfer_service)
+        self.allowed_hosts = allowed_hosts
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
         self._socket: socket.socket | None = None
@@ -272,6 +279,7 @@ class McpService:
         self._socket = listener
         self.port = listener.getsockname()[1]
         hosts = {"127.0.0.1", "localhost", self.host}
+        hosts.update(self.allowed_hosts)
         if self.host == "0.0.0.0":
             try:
                 hosts.update(socket.gethostbyname_ex(socket.gethostname())[2])

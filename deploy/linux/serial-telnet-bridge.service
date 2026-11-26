@@ -1,0 +1,20 @@
+[Unit]
+Description=Multi-port Serial Telnet and MCP bridge
+After=network.target
+
+[Service]
+Type=simple
+User=serialbridge
+Group=serialbridge
+SupplementaryGroups=dialout
+EnvironmentFile=/etc/serial-telnet-bridge/credentials.env
+ExecStart=/opt/serial-telnet-bridge/venv/bin/serial-telnet-bridge --config /etc/serial-telnet-bridge/config.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+StateDirectory=serial-telnet-bridge
+WorkingDirectory=/var/lib/serial-telnet-bridge
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
