@@ -5,10 +5,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer, Slot
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QMainWindow, QPushButton, QTabWidget
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QPushButton, QTabWidget, QWidget
 
 from .bridge_page import BridgePage, PortEnumerator
 from .controller import BridgeController
+from .mcp_ui import McpDialog, McpManager
 from .models import BridgeConfig, ServiceState
 from .settings import AppSettings
 
@@ -22,6 +23,7 @@ class MainWindow(QMainWindow):
         list_ports: PortEnumerator,
         log_directory: Path | None = None,
         controller_factory: Callable[[], BridgeController] = BridgeController,
+        mcp_manager: McpManager | None = None,
     ) -> None:
         super().__init__()
         self.settings_store = settings_store
@@ -29,6 +31,9 @@ class MainWindow(QMainWindow):
         self._log_directory = log_directory
         self._controller_factory = controller_factory
         self._closing = False
+        self.mcp_manager = mcp_manager
+        self._mcp_dialog = None
+        self._mcp_stopped = mcp_manager is None
         self._pending: set[BridgePage] = set()
         self.setWindowTitle("串口 Telnet 桥接器")
         self.resize(1100, 740)
@@ -38,7 +43,19 @@ class MainWindow(QMainWindow):
         self.tabs.tabCloseRequested.connect(self._close_tab)
         self.add_button = QPushButton("＋ 新建桥接")
         self.add_button.clicked.connect(self.add_bridge)
-        self.tabs.setCornerWidget(self.add_button)
+        corner = QWidget()
+        corner_layout = QHBoxLayout(corner)
+        corner_layout.setContentsMargins(0, 0, 0, 0)
+        self.mcp_button = QPushButton("MCP 服务")
+        self.mcp_button.setEnabled(mcp_manager is not None)
+        self.mcp_button.clicked.connect(self._show_mcp)
+        corner_layout.addWidget(self.mcp_button)
+        corner_layout.addWidget(self.add_button)
+        self.tabs.setCornerWidget(corner)
+        if mcp_manager is not None:
+            mcp_manager.changed.connect(self._mcp_status)
+            mcp_manager.finished.connect(self._mcp_finished)
+            self._mcp_status()
         self.setCentralWidget(self.tabs)
         for profile in settings_store.load_profiles():
             self._add_page(profile)
@@ -48,6 +65,22 @@ class MainWindow(QMainWindow):
 
     def _pages(self) -> list[BridgePage]:
         return [self.tabs.widget(i) for i in range(self.tabs.count())]
+
+    def _show_mcp(self):
+        if self._mcp_dialog is None:
+            self._mcp_dialog = McpDialog(self.mcp_manager, self)
+        self._mcp_dialog.show()
+        self._mcp_dialog.raise_()
+        self._mcp_dialog.activateWindow()
+
+    def _mcp_status(self):
+        manager = self.mcp_manager
+        self.statusBar().showMessage(f"MCP：{manager.status}  {manager.url}")
+
+    def _mcp_finished(self):
+        self._mcp_stopped = True
+        if self._closing:
+            QTimer.singleShot(0, self.close)
 
     def _add_page(self, profile: dict[str, object]) -> BridgePage:
         page = BridgePage(
@@ -128,12 +161,16 @@ class MainWindow(QMainWindow):
         if not self._closing:
             self._closing = True
             self.tabs.setEnabled(False)
+            if self._mcp_dialog is not None:
+                self._mcp_dialog.close()
+            if self.mcp_manager is not None:
+                self.mcp_manager.shutdown()
             self._save_profiles()
             self.settings_store.save_geometry(bytes(self.saveGeometry()))
             for page in self._pages():
                 if page.controller.state not in IDLE:
                     self._stop_for_close(page)
-        if self._pending:
+        if self._pending or not self._mcp_stopped:
             event.ignore()
         else:
             event.accept()

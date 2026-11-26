@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import socket
 import threading
 from collections.abc import Callable
@@ -11,11 +12,39 @@ from typing import Any, Literal
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from serial.tools import list_ports
+from starlette.responses import JSONResponse
 
 from .sessions import SessionHub
 
 LOGGER = logging.getLogger(__name__)
+
+
+class BearerAuth:
+    """Authenticate every HTTP request before dispatching to MCP."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.expected = f"Bearer {token}".encode("ascii")
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+            valid = False
+            if len(values) == 1:
+                scheme, _, credential = values[0].partition(b" ")
+                valid = scheme.lower() == b"bearer" and secrets.compare_digest(
+                    b"Bearer " + credential, self.expected,
+                )
+            if not valid:
+                response = JSONResponse(
+                    {"error": "Unauthorized"}, status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 async def _call(function: Callable, *args, **kwargs) -> dict:
@@ -154,9 +183,12 @@ class McpService:
     def __init__(
         self, hub: SessionHub, port: int = 8765,
         port_enumerator: Callable = list_ports.comports,
+        host: str = "127.0.0.1", token: str = "",
     ):
         self.hub = hub
         self.port = port
+        self.host = host
+        self.token = token
         self.mcp = create_mcp(hub, port_enumerator)
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
@@ -165,14 +197,15 @@ class McpService:
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/mcp"
+        host = "127.0.0.1" if self.host == "0.0.0.0" else self.host
+        return f"http://{host}:{self.port}/mcp"
 
     def start(self) -> str:
         if self._thread is not None:
             raise RuntimeError("MCP service already started")
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            listener.bind(("127.0.0.1", self.port))
+            listener.bind((self.host, self.port))
             listener.listen(128)
             listener.setblocking(False)
         except OSError:
@@ -180,10 +213,23 @@ class McpService:
             raise
         self._socket = listener
         self.port = listener.getsockname()[1]
+        hosts = {"127.0.0.1", "localhost", self.host}
+        if self.host == "0.0.0.0":
+            try:
+                hosts.update(socket.gethostbyname_ex(socket.gethostname())[2])
+            except OSError:
+                LOGGER.warning("Could not enumerate local host addresses")
+        self.mcp.settings.transport_security = TransportSecuritySettings(
+            allowed_hosts=[f"{host}:{self.port}" for host in hosts],
+            allowed_origins=[f"http://{host}:{self.port}" for host in hosts],
+        )
+        app = self.mcp.streamable_http_app()
+        if self.token:
+            app = BearerAuth(app, self.token)
         ready = threading.Event()
         server = _Server(
             uvicorn.Config(
-                self.mcp.streamable_http_app(), host="127.0.0.1", port=self.port,
+                app, host=self.host, port=self.port,
                 loop="asyncio", http="h11", ws="none", log_config=None,
                 access_log=False, timeout_graceful_shutdown=5,
             ), ready,
@@ -206,15 +252,16 @@ class McpService:
             server.should_exit = True
             self._thread.join(timeout=10)
             raise RuntimeError(f"MCP service failed to start: {self._error}")
+        self.hub.resume()
         return self.url
 
     def stop(self) -> None:
-        self.hub.close()
+        self.hub.suspend()
         if self._server is not None:
             self._server.should_exit = True
         if self._thread is not None:
             self._thread.join(timeout=10)
             if self._thread.is_alive():
-                LOGGER.error("MCP service has not finished shutting down")
+                raise RuntimeError("MCP 服务尚未完成停止，请重试。")
             else:
                 self._thread = None

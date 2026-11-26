@@ -5,6 +5,7 @@ import socket
 import threading
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -157,3 +158,57 @@ def test_port_conflict_does_not_disable_bridges():
     channel.set_state("running")
     assert hub.attach("COM8")["state"] == "running"
     service.stop()
+
+
+def test_bearer_auth_guards_http_and_accepts_authenticated_mcp():
+    hub = SessionHub()
+    service = McpService(
+        hub, port=0, host="0.0.0.0", token="test-secret", port_enumerator=lambda: [],
+    )
+    url = service.start()
+
+    async def scenario():
+        async with httpx.AsyncClient() as http:
+            for headers in ({}, {"Authorization": "Bearer wrong"}):
+                response = await http.post(url, headers=headers, json={})
+                assert response.status_code == 401
+                assert response.headers["www-authenticate"] == "Bearer"
+                assert "test-secret" not in response.text
+        async with (
+            httpx.AsyncClient(headers={"Authorization": "Bearer test-secret"}) as http,
+            streamable_http_client(url, http_client=http) as (reader, writer, _),
+            ClientSession(reader, writer) as client,
+        ):
+            await client.initialize()
+            assert len((await client.list_tools()).tools) == 6
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        service.stop()
+
+
+def test_service_restart_reuses_history_but_not_ai_sessions():
+    hub = SessionHub()
+    channel = hub.register(
+        BridgeConfig(SerialConfig("COM8"), TelnetConfig()), lambda data: len(data),
+    )
+    channel.set_state("running")
+    first = McpService(hub, port=0)
+    first.start()
+    old = hub.attach("COM8")["session_id"]
+    first.stop()
+    channel.feed(b"still observing")
+    # Creating bridges remains possible while MCP is off.
+    hub.register(BridgeConfig(SerialConfig("COM9"), TelnetConfig()), lambda data: len(data))
+    with pytest.raises(RuntimeError):
+        hub.attach("COM8")
+    second = McpService(hub, port=first.port, token="new-token")
+    second.start()
+    try:
+        with pytest.raises(ValueError):
+            hub.send(old, "x")
+        new = hub.attach("COM8")["session_id"]
+        assert hub.read(new, tail_lines=1)["output"] == "still observing"
+    finally:
+        second.stop()

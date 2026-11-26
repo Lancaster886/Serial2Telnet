@@ -87,6 +87,7 @@ class SessionHub:
         self._channels: dict[str, Channel] = {}
         self._sessions: dict[str, Session] = {}
         self._closed = False
+        self._accepting = True
 
     def register(self, config: BridgeConfig, writer: Callable[[bytes], int]) -> Channel:
         with self._lock:
@@ -108,7 +109,7 @@ class SessionHub:
         if encoding not in ENCODINGS or newline not in NEWLINES:
             raise ValueError("Unsupported encoding or newline")
         with self._lock:
-            if self._closed:
+            if self._closed or not self._accepting:
                 raise RuntimeError("Session service is stopped")
             channel = self._channels.get(port.casefold())
             if channel is None:
@@ -149,6 +150,18 @@ class SessionHub:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+        self.suspend()
+
+    def resume(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Session service is stopped")
+            self._accepting = True
+
+    def suspend(self) -> None:
+        """Cancel AI sessions while keeping physical bridges and RX history alive."""
+        with self._lock:
+            self._accepting = False
             ids = list(self._sessions)
         for session_id in ids:
             self.detach(session_id)
