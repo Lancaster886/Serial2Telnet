@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import shlex
 import threading
 import time
 import uuid
@@ -13,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 import regex
 
 from .models import BridgeConfig
+from .terminal_text import readable_page
 
 NEWLINES = {"none": b"", "cr": b"\r", "lf": b"\n", "crlf": b"\r\n"}
 ENCODINGS = {"utf-8", "ascii", "latin-1", "gbk", "gb18030"}
@@ -66,6 +68,15 @@ class Channel:
 
 
 @dataclass
+class ShellCommand:
+    command_id: str
+    start: int
+    marker: object
+    exit_code: int | None = None
+    end: int | None = None
+
+
+@dataclass
 class Session:
     channel: Channel
     cursor: int
@@ -74,6 +85,7 @@ class Session:
     cancelled: threading.Event = field(default_factory=threading.Event)
     operation: threading.Lock = field(default_factory=threading.Lock)
     write_gate: threading.Lock = field(default_factory=threading.Lock)
+    shell_command: ShellCommand | None = None
 
 
 class SessionHub:
@@ -243,6 +255,7 @@ class SessionHub:
         self, session: Session, start: int, pattern, timeout_ms: int,
         max_bytes: int, mode: str, idle_ms: int | None, cancel: threading.Event,
         *, advance: bool = True,
+        shell: ShellCommand | None = None, clean: bool = False,
     ) -> dict:
         channel = session.channel
         deadline = time.monotonic() + timeout_ms / 1000
@@ -254,15 +267,27 @@ class SessionHub:
                 oldest = channel.end - len(channel.data)
                 actual_start = max(start, oldest)
                 raw = bytes(channel.data[actual_start - oldest:])
+                match_text = raw.decode(session.encoding, "replace")
+                if shell is not None:
+                    shell_raw = bytes(channel.data[max(shell.start, oldest) - oldest:])
+                    if shell.exit_code is None:
+                        marker_match = shell.marker.search(shell_raw)
+                        if marker_match:
+                            shell.exit_code = int(marker_match.group(1))
+                            shell.end = max(shell.start, oldest) + marker_match.end()
+                    if shell.end is not None:
+                        match_text = bytes(channel.data[max(shell.end, oldest) - oldest:]).decode(
+                            session.encoding, "replace",
+                        )
                 reason = None
                 if session.cancelled.is_set() or cancel.is_set():
                     reason = "cancelled"
                 elif channel.state != "running":
                     reason = "disconnected"
-                elif pattern is not None:
+                elif pattern is not None and (shell is None or shell.exit_code is not None):
                     try:
                         match = pattern.search(
-                            raw.decode(session.encoding, "replace"), timeout=0.05,
+                            match_text, timeout=0.05,
                         )
                     except TimeoutError:
                         reason = "pattern_timeout"
@@ -270,7 +295,9 @@ class SessionHub:
                         if match:
                             matched = match.group()
                             reason = "matched"
-                elif idle_ms is None and (raw or timeout_ms == 0):
+                elif shell is not None and shell.exit_code is not None:
+                    reason = "shell_exit"
+                elif shell is None and idle_ms is None and (raw or timeout_ms == 0):
                     reason = "available"
                 if (
                     reason is None and idle_ms is not None and raw
@@ -288,14 +315,16 @@ class SessionHub:
                 output = chunk.hex(" ")
             else:
                 decoder = codecs.getincrementaldecoder(session.encoding)(errors="replace")
-                output = decoder.decode(chunk, final=channel.state != "running")
+                output = decoder.decode(
+                    chunk, final=channel.state != "running" and len(chunk) == len(raw),
+                )
                 pending = decoder.getstate()[0]
                 if pending:
                     chunk = chunk[:-len(pending)]
             next_cursor = actual_start + len(chunk)
             if advance:
                 session.cursor = next_cursor
-            return {
+            result = {
                 "output": output, "mode": mode,
                 "completion_reason": reason, "matched": matched,
                 "timed_out": reason == "timeout", "disconnected": channel.state != "running",
@@ -304,13 +333,26 @@ class SessionHub:
                 "truncated": len(raw) > max_bytes,
                 "pending": next_cursor < channel.end,
                 "dropped_bytes": max(0, oldest - start),
-                "last_rx_at": channel.last_rx_at, "exit_code": None,
+                "last_rx_at": channel.last_rx_at,
+                "exit_code": shell.exit_code if shell else None,
             }
+            if clean and mode == "text":
+                prefix = bytes(channel.data[:actual_start - oldest]).decode(
+                    session.encoding, "replace",
+                )
+                result["clean_output"] = readable_page(prefix, output)
+            if shell:
+                result.update(
+                    command_id=shell.command_id, command_completed=shell.exit_code is not None,
+                    prompt_matched=reason == "matched", command_start_cursor=shell.start,
+                )
+            return result
 
     def read(
         self, session_id: str, cursor: int | None = None, tail_lines: int | None = None,
         wait_for: str | None = None, timeout_ms: int = 0, max_bytes: int = 16384,
         mode: str = "text", cancel: threading.Event | None = None,
+        clean: bool = False, command_id: str | None = None,
     ) -> dict:
         self._limits(timeout_ms, max_bytes)
         if mode not in {"text", "hex"}:
@@ -322,6 +364,15 @@ class SessionHub:
         pattern = self._pattern(wait_for)
         session = self._session(session_id)
         with self._operation(session):
+            shell = None
+            if command_id is not None:
+                shell = session.shell_command
+                if shell is None or shell.command_id != command_id:
+                    raise ValueError(
+                        "Unknown command_id; only the latest POSIX command is retained"
+                    )
+                if tail_lines is not None:
+                    raise ValueError("command_id cannot combine with tail_lines")
             with session.channel.condition:
                 start = session.cursor if cursor is None else cursor
                 if tail_lines is not None:
@@ -330,27 +381,55 @@ class SessionHub:
             return self._collect(
                 session, start, pattern, timeout_ms, max_bytes, mode, None,
                 cancel or threading.Event(), advance=tail_lines is None,
+                shell=shell, clean=clean,
             )
 
     def execute(
         self, session_id: str, command: str, expect: str | None = None,
         timeout_ms: int = 10000, idle_ms: int = 300, max_bytes: int = 16384,
         newline: str | None = None, cancel: threading.Event | None = None,
+        execution_mode: str = "raw", clean: bool = False,
     ) -> dict:
         self._limits(timeout_ms, max_bytes, idle_ms)
         pattern = self._pattern(expect)
         session = self._session(session_id)
+        if execution_mode not in {"raw", "posix"}:
+            raise ValueError("execution_mode must be raw or posix")
+        shell = None
+        if execution_mode == "posix":
+            if any(char in command for char in "\r\n\x00"):
+                raise ValueError("POSIX mode accepts one shell command line without CR/LF/NUL")
+            if (newline or session.newline) == "none":
+                raise ValueError("POSIX mode requires a command newline")
+            command_id = uuid.uuid4().hex
+            # The complete marker does not appear in input echo. eval runs in a
+            # subshell so exit/exec and syntax errors still reach the outer printf.
+            command = (
+                f"( eval {shlex.quote(command)} ); "
+                f"printf '\\n%s%s:%d\\n' '__MCP_' '{command_id}' \"$?\""
+            )
+            shell = ShellCommand(
+                command_id, 0,
+                regex.compile(rb"(?:^|\n)__MCP_" + command_id.encode() + rb":([0-9]{1,3})\r?\n"),
+            )
         payload = self._encode(session, command, "text", newline)
         cancel = cancel or threading.Event()
         with self._operation(session, writing=True):
             with session.channel.condition:
                 start = session.channel.end
+            if shell:
+                shell.start = start
+                session.shell_command = shell
             sent = self._write(session, payload, cancel)
             if sent["completion_reason"] != "sent":
-                return {**sent, "next_cursor": start}
+                return {
+                    **sent, "next_cursor": start,
+                    "command_id": shell.command_id if shell else None,
+                }
             result = self._collect(
                 session, start, pattern, timeout_ms, max_bytes, "text",
-                idle_ms if pattern is None else None, cancel,
+                idle_ms if pattern is None and shell is None else None, cancel,
+                shell=shell, clean=clean,
             )
             return {**result, "bytes_written": sent["bytes_written"]}
 

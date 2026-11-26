@@ -1,6 +1,7 @@
 """Real HTTP MCP client/server integration, without physical serial hardware."""
 
 import asyncio
+import re
 import socket
 import threading
 from types import SimpleNamespace
@@ -21,7 +22,11 @@ def test_http_discovery_execute_history_and_detach():
 
     def write(data):
         writes.append(data)
-        channel.feed(b"answer\r\nboard# ")
+        marker = re.search(rb"'__MCP_' '([0-9a-f]{32})'", data)
+        if marker:
+            channel.feed(b"\x1b[32manswer\x1b[0m\r\n__MCP_" + marker[1] + b":1\r\nboard# ")
+        else:
+            channel.feed(b"answer\r\nboard# ")
         return len(data)
 
     channel = hub.register(BridgeConfig(SerialConfig("COM8"), TelnetConfig()), write)
@@ -59,6 +64,17 @@ def test_http_discovery_execute_history_and_detach():
                 assert writes == [b"help\r"]
                 result = await call("serial_read", {"session_id": sid, "tail_lines": 1})
                 assert result["output"] == "board# "
+                result = await call("serial_execute", {
+                    "session_id": sid, "command": "false", "execution_mode": "posix",
+                    "clean": True, "expect": "board# ",
+                })
+                assert result["exit_code"] == 1
+                assert result["prompt_matched"]
+                assert "\x1b" not in result["clean_output"]
+                result = await call("serial_read", {
+                    "session_id": sid, "command_id": result["command_id"], "clean": True,
+                })
+                assert result["command_completed"]
                 assert (await call("serial_detach", {"session_id": sid}))["detached"]
                 assert channel.state == "running"
                 result = await client.call_tool("serial_send", {"session_id": sid, "data": "x"})

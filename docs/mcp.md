@@ -35,7 +35,7 @@ GUI、Telnet、MCP 使用同一个 `SerialWorker`。MCP 不独占打开第二个
 - 新会话的读取游标位于当时的 RX 末尾。查看之前的输出使用 `tail_lines` 或明确的历史游标。
 - 编码和行尾仅作用于该 AI 会话，不改变 Telnet 行尾归一化规则。
 
-### `serial_execute(session_id, command, expect=null, timeout_ms=10000, idle_ms=300, max_bytes=16384, newline=null)`
+### `serial_execute(session_id, command, expect=null, timeout_ms=10000, idle_ms=300, max_bytes=16384, newline=null, execution_mode="raw", clean=false)`
 
 记录 RX 末尾位置，发送一次命令，然后收集新输出：
 
@@ -45,12 +45,12 @@ GUI、Telnet、MCP 使用同一个 `SerialWorker`。MCP 不独占打开第二个
 - 匹配可以跨接收块，提示符不必带换行。匹配范围为仍保留的本次 RX，不受返回大小限制。
 - 正则针对解码后的原始终端文本，不自动移除 ANSI；可用 `(?m)` 开启多行锚点。
 - 回显、异步日志也属于 RX。选择完整、输出特有的匹配条件，避免把命令回显当成结果。
-- 不自动查询 shell 退出码，`exit_code=null`。
+- 默认 raw 模式不查询 shell 退出码，`exit_code=null`。确认目标为 POSIX shell 后可显式使用下述 posix 模式。
 - 不自动重试命令，尤其是超时、部分写入或断线时。
 
 `timeout_ms` 范围 0–120000；串口写入另有 2 秒写超时。`max_bytes` 范围 4–65536，按原始字节计数。超时仍返回捕获的部分输出。
 
-### `serial_read(session_id, cursor=null, tail_lines=null, wait_for=null, timeout_ms=0, max_bytes=16384, mode="text")`
+### `serial_read(session_id, cursor=null, tail_lines=null, wait_for=null, timeout_ms=0, max_bytes=16384, mode="text", clean=false, command_id=null)`
 
 - 默认读取并推进本会话游标；不同会话互不消费对方的数据。
 - 指定 `cursor` 可重读，返回的 `next_cursor` 可用于分页。
@@ -60,6 +60,47 @@ GUI、Telnet、MCP 使用同一个 `SerialWorker`。MCP 不独占打开第二个
 - `mode="hex"` 返回原始字节的十六进制表示。文本模式保留末尾不完整字符，留给下一次读取，不因为接收分块而损坏 UTF-8。
 
 每个桥接保留 1 MiB 有界 RX 字节缓冲，不需要 AI 持续轮询。不是永久磁盘抓包；界面清屏不清除此历史。
+
+## 实机交互优化
+
+### 明确获取 shell 退出码
+
+已确认是 Linux / POSIX shell 时，可以使用：
+
+```json
+{
+  "session_id": "…",
+  "command": "uname -a; false",
+  "execution_mode": "posix",
+  "expect": "(?m)^\\[root@Ingenic-uc1_1:[^\\r\\n]*\\]# ?",
+  "clean": true,
+  "timeout_ms": 5000
+}
+```
+
+工具在子 shell 中执行命令，并输出随机结束标记及 `$?`。完整标记不会连续出现在发送文本中，避免命令回显被当成完成。返回 `exit_code=1`、`command_completed=true`；若同时指定 expect，仅在结束标记之后匹配提示符，成功时 `prompt_matched=true`。
+
+- 不提供 expect 时，结束标记出现即可返回 `completion_reason=shell_exit`，不保证提示符已完整到达。
+- 等待提示符超时但已收到结束标记时，仍返回已知的 exit_code，明确区分“命令已结束”和“提示符已就绪”。
+- 仅支持不含 CR/LF/NUL 的一行 shell 代码；一行内可以组合命令。不适用于 U-Boot、AT 或交互式登录。
+- 使用子 shell，`cd`、变量赋值等不影响外层终端；需要保持终端状态时用 raw 模式。
+- 返回码表示整段 shell 代码的最终状态，不代表其中每条命令都成功。中途断线或 Ctrl-C 可能使结束标记缺失，此时不猜测返回码。
+
+### 超时后继续跟踪，不重发
+
+posix 执行返回 `command_id`。若超时，后续调用：
+
+```json
+{"session_id":"…","command_id":"返回的 command_id","timeout_ms":5000}
+```
+
+通过 `serial_read` 继续等待同一命令结束。可附带 `wait_for` 在结束标记后匹配提示符，即使标记或提示符跨两次读取也能识别。只保留本会话最新一次 posix 命令记录；输出本身仍从当前游标分页。历史被覆盖时照常报告 dropped_bytes，缺失的结束标记无法恢复。
+
+### 可读文本视图
+
+execute / read 的 `clean=true` 会额外返回 `clean_output`：过滤 ANSI CSI/OSC 和控制字符，将 CR、CRLF、CRCRLF 规范化为 LF。分页时会使用保留的前文恢复过滤状态，避免跨页 ANSI 片段泄漏。
+
+原始 `output`、历史字节和游标完全保留；仍可用 hex 获取原始数据。该视图不是完整终端模拟器，不猜测删除命令回显、不拼接可能合法的换行、不还原光标移动覆盖。历史覆盖后，已经丢失的控制序列上下文也无法恢复。
 
 ### `serial_send(session_id, data, mode="text", newline="none", wait_for=null, timeout_ms=10000, trigger_command=null)`
 
@@ -101,6 +142,7 @@ AI 打开了多个会话时，需要结束所有会话后再告诉用户“我�
 | 字段 | 含义 |
 | --- | --- |
 | `completion_reason=matched` | 命中所给正则，不等于业务成功 |
+| `completion_reason=shell_exit` | posix 模式已取得退出码，提示符可能尚未到达 |
 | `completion_reason=idle` | 收到新数据后暂时静默，不等于命令结束 |
 | `completion_reason=timeout` | 等待期限到；不要自动重发 |
 | `completion_reason=available` | 返回当前可用历史 |

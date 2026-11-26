@@ -100,6 +100,7 @@ def create_mcp(hub: SessionHub, port_enumerator: Callable = list_ports.comports)
         session_id: str, command: str, expect: str | None = None,
         timeout_ms: int = 10000, idle_ms: int = 300, max_bytes: int = 16384,
         newline: Literal["none", "cr", "lf", "crlf"] | None = None,
+        execution_mode: Literal["raw", "posix"] = "raw", clean: bool = False,
     ) -> dict[str, Any]:
         """Send one command, then capture new RX until regex matches or the deadline expires.
 
@@ -108,10 +109,18 @@ def create_mcp(hub: SessionHub, port_enumerator: Callable = list_ports.comports)
         Echoed command text can match: choose an output-specific pattern. Device asynchronous
         logs may interleave with replies. max_bytes bounds returned output, not matching.
         Continue truncated output using next_cursor; dropped_bytes indicates overwritten
-        history. timeout_ms <= 120000. No retries; exit_code is unknown (null).
+        history. timeout_ms <= 120000. No retries. raw preserves existing terminal behavior.
+        posix is opt-in ONLY for a confirmed POSIX shell: executes one command line in a
+        subshell, captures its exit_code with a unique echo-resistant marker. cd/variables
+        do not persist outside that subshell. With expect, wait for a prompt AFTER the
+        exit marker. Without expect, return on the marker (prompt may still be arriving).
+        On timeout use serial_read(command_id=returned_id) to resume, never resend.
+        clean=true adds clean_output (ANSI/control filtering and CRLF normalization);
+        original output and byte cursors remain unchanged. It is not a terminal emulator.
         """
         return await _call(
             hub.execute, session_id, command, expect, timeout_ms, idle_ms, max_bytes, newline,
+            execution_mode=execution_mode, clean=clean,
         )
 
     @server.tool()
@@ -119,6 +128,7 @@ def create_mcp(hub: SessionHub, port_enumerator: Callable = list_ports.comports)
         session_id: str, cursor: int | None = None, tail_lines: int | None = None,
         wait_for: str | None = None, timeout_ms: int = 0, max_bytes: int = 16384,
         mode: Literal["text", "hex"] = "text",
+        clean: bool = False, command_id: str | None = None,
     ) -> dict[str, Any]:
         """Read incremental RX, replay from a byte cursor, or peek at last N lines.
 
@@ -127,9 +137,13 @@ def create_mcp(hub: SessionHub, port_enumerator: Callable = list_ports.comports)
         Use attach's next_cursor for new-only waits. Without a pattern, timeout waits for
         data. Output needs no newline. Raw hex is lossless. Cursors belong to this connection
         generation, not another attach after restart. Truncation is pageable; loss is reported.
+        command_id resumes completion tracking for the latest POSIX execute, including a
+        split exit marker across calls. wait_for then matches only AFTER that marker.
+        clean=true adds readable clean_output for text; original output remains available.
         """
         return await _call(
             hub.read, session_id, cursor, tail_lines, wait_for, timeout_ms, max_bytes, mode,
+            clean=clean, command_id=command_id,
         )
 
     @server.tool()

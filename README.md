@@ -93,6 +93,8 @@ python main.py --no-mcp
 
 六个工具、参数、完整交互示例及完成判定见 [MCP 使用说明](docs/mcp.md)。
 
+确认设备为 POSIX shell 后，`serial_execute(execution_mode="posix")` 可返回真实退出码，并通过 `command_id` 在超时后继续跟踪，无需重发命令。`clean=true` 提供过滤 ANSI、规范化换行的可读输出，同时保留原始输出和字节游标。
+
 ## Telnet 客户端与防火墙
 
 在服务所在电脑上，可使用 Windows Telnet Client：
