@@ -83,7 +83,7 @@ class Session:
     encoding: str
     newline: str
     cancelled: threading.Event = field(default_factory=threading.Event)
-    operation: threading.Lock = field(default_factory=threading.Lock)
+    operation: threading.RLock = field(default_factory=threading.RLock)
     write_gate: threading.Lock = field(default_factory=threading.Lock)
     shell_command: ShellCommand | None = None
 
@@ -100,6 +100,7 @@ class SessionHub:
         self._sessions: dict[str, Session] = {}
         self._closed = False
         self._accepting = True
+        self._reservation = threading.local()
 
     def register(self, config: BridgeConfig, writer: Callable[[bytes], int]) -> Channel:
         with self._lock:
@@ -179,12 +180,24 @@ class SessionHub:
             self.detach(session_id)
 
     @contextmanager
+    def transaction(self, session_id: str):
+        """Reserve a COM for a multi-step operation on this worker thread."""
+        session = self._session(session_id)
+        with self._operation(session, writing=True):
+            previous = getattr(self._reservation, "session", None)
+            self._reservation.session = session
+            try:
+                yield session
+            finally:
+                self._reservation.session = previous
+
+    @contextmanager
     def _operation(self, session: Session, writing: bool = False):
         if not session.operation.acquire(blocking=False):
             raise ValueError("Session busy; wait for its current operation or detach to cancel")
         acquired = False
         try:
-            if writing:
+            if writing and getattr(self._reservation, "session", None) is not session:
                 acquired = session.channel.transaction.acquire(blocking=False)
                 if not acquired:
                     raise ValueError("COM port busy with another AI command; do not resend blindly")

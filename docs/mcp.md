@@ -1,5 +1,7 @@
 # 串口 MCP 使用说明
 
+现提供 6 个串口工具及 3 个文件传输工具。`file_probe`、`file_transfer`、`file_cleanup` 见 [文件传输说明](file-transfer.md)。
+
 ## 连接与共享模型
 
 桌面程序默认提供 `http://127.0.0.1:8765/mcp`，使用 MCP Streamable HTTP，支持标准初始化、工具发现和结构化工具结果。客户端应使用 HTTP MCP 连接方式，不是 SSE-only 或 stdio 配置。

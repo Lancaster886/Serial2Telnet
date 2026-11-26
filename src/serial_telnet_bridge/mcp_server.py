@@ -1,4 +1,4 @@
-"""Six MCP tools served by the running desktop app over loopback HTTP."""
+"""Serial and file-transfer MCP tools served by the running desktop app."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from serial.tools import list_ports
 from starlette.responses import JSONResponse
 
 from .sessions import SessionHub
+from .transfers import TransferService
 
 LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +74,48 @@ def create_mcp(hub: SessionHub, port_enumerator: Callable = list_ports.comports)
         ),
         host="127.0.0.1", stateless_http=True, json_response=True,
     )
+
+    @server.tool()
+    async def file_probe(session_id: str) -> dict[str, Any]:
+        """Probe transfer tools in a CONFIRMED POSIX shell on the user-selected COM.
+
+        Does not reopen serial. Reports ordered WebDAV URLs (never credentials),
+        serial transfer utilities, Base64 and checksum capabilities.
+        """
+        return await _call(transfers.probe, session_id)
+
+    @server.tool()
+    async def file_transfer(
+        session_id: str, direction: Literal["to_board", "from_board"],
+        local_path: str, remote_path: str, overwrite: bool = False,
+        max_bytes: int = 67108864,
+    ) -> dict[str, Any]:
+        """Transfer a file between this desktop's filesystem and a confirmed POSIX shell.
+
+        Requires absolute remote_path and an already attached user-selected COM session.
+        Ordered WebDAV primary/backup first; both unavailable returns webdav_unavailable.
+        If host can use DAV but board cannot, probe serial protocols then Base64 fallback.
+        Reserves COM for the whole transfer. Never retry an uncertain board command.
+        Checks size + SHA256/MD5 before publishing the destination. overwrite defaults false.
+        Staging WebDAV objects are deleted even on failure; failed deletes are journaled.
+        cleanup_pending or device_temp_paths indicate incomplete cleanup, not success.
+        Cancellation does not imply a board process has stopped; inspect before new writes.
+        local_path is on the machine running SerialTelnetBridge, not the AI client's machine.
+        """
+        return await _call(
+            transfers.transfer, session_id, direction, local_path, remote_path,
+            overwrite, max_bytes,
+        )
+
+    @server.tool()
+    async def file_cleanup() -> dict[str, Any]:
+        """Retry deletion of this application's journaled WebDAV staging objects only.
+
+        Never removes unrelated server files or active transfers. Safe after app restart.
+        After an uncertain device upload, first confirm that the board process has stopped;
+        this explicit cleanup also retries deferred objects excluded from automatic cleanup.
+        """
+        return await _call(transfers.cleanup)
 
     @server.tool()
     async def serial_list() -> dict[str, Any]:
@@ -178,6 +221,7 @@ def create_mcp(hub: SessionHub, port_enumerator: Callable = list_ports.comports)
         """
         return await asyncio.to_thread(hub.detach, session_id)
 
+    transfers = TransferService(hub)
     return server
 
 

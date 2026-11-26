@@ -91,7 +91,9 @@ python main.py --no-mcp
 
 打包后的 exe 也接受相同参数。MCP 与 Telnet 使用不同监听端口。
 
-六个工具、参数、完整交互示例及完成判定见 [MCP 使用说明](docs/mcp.md)。
+串口工具、参数、完整交互示例及完成判定见 [MCP 使用说明](docs/mcp.md)。
+
+另提供 `file_probe`、`file_transfer`、`file_cleanup`，支持主备 WebDAV 中转、串口协议探测、Base64 分块兜底、校验和中转自动清理。主窗口 **文件传输** 配置服务。详见 [文件传输说明](docs/file-transfer.md)。
 
 确认设备为 POSIX shell 后，`serial_execute(execution_mode="posix")` 可返回真实退出码，并通过 `command_id` 在超时后继续跟踪，无需重发命令。`clean=true` 提供过滤 ANSI、规范化换行的可读输出，同时保留原始输出和字节游标。
 

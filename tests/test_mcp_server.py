@@ -45,6 +45,7 @@ def test_http_discovery_execute_history_and_detach():
                 assert {tool.name for tool in tools.tools} == {
                     "serial_list", "serial_attach", "serial_execute", "serial_read",
                     "serial_send", "serial_detach",
+                    "file_probe", "file_transfer", "file_cleanup",
                 }
 
                 async def call(name, arguments=None):
@@ -196,7 +197,7 @@ def test_bearer_auth_guards_http_and_accepts_authenticated_mcp():
             ClientSession(reader, writer) as client,
         ):
             await client.initialize()
-            assert len((await client.list_tools()).tools) == 6
+            assert len((await client.list_tools()).tools) == 9
 
     try:
         asyncio.run(scenario())

@@ -12,6 +12,7 @@ from .controller import BridgeController
 from .mcp_ui import McpDialog, McpManager
 from .models import BridgeConfig, ServiceState
 from .settings import AppSettings
+from .transfer_ui import TransferDialog
 
 IDLE = (ServiceState.STOPPED, ServiceState.ERROR)
 
@@ -33,6 +34,7 @@ class MainWindow(QMainWindow):
         self._closing = False
         self.mcp_manager = mcp_manager
         self._mcp_dialog = None
+        self._transfer_dialog = None
         self._mcp_stopped = mcp_manager is None
         self._pending: set[BridgePage] = set()
         self.setWindowTitle("串口 Telnet 桥接器")
@@ -50,6 +52,9 @@ class MainWindow(QMainWindow):
         self.mcp_button.setEnabled(mcp_manager is not None)
         self.mcp_button.clicked.connect(self._show_mcp)
         corner_layout.addWidget(self.mcp_button)
+        self.transfer_button = QPushButton("文件传输")
+        self.transfer_button.clicked.connect(self._show_transfer)
+        corner_layout.addWidget(self.transfer_button)
         corner_layout.addWidget(self.add_button)
         self.tabs.setCornerWidget(corner)
         if mcp_manager is not None:
@@ -72,6 +77,13 @@ class MainWindow(QMainWindow):
         self._mcp_dialog.show()
         self._mcp_dialog.raise_()
         self._mcp_dialog.activateWindow()
+
+    def _show_transfer(self):
+        if self._transfer_dialog is None:
+            self._transfer_dialog = TransferDialog(self)
+        self._transfer_dialog.show()
+        self._transfer_dialog.raise_()
+        self._transfer_dialog.activateWindow()
 
     def _mcp_status(self):
         manager = self.mcp_manager
