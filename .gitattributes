@@ -1,0 +1,4 @@
+deploy/linux/*.sh text eol=lf
+deploy/linux/*.service text eol=lf
+deploy/linux/*.toml text eol=lf
+deploy/linux/*.env text eol=lf

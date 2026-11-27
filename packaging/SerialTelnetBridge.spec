@@ -19,7 +19,12 @@ from build_support.pyinstaller_qt_filter import filter_qt_toc_entries
 # Designer and multimedia components to the onedir package.
 datas = [(str(PACKAGE_ROOT / "styles.qss"), "serial_telnet_bridge")]
 binaries = []
-hiddenimports = []
+# Uvicorn selects these implementations via import strings at runtime.
+hiddenimports = [
+    "uvicorn.loops.asyncio",
+    "uvicorn.protocols.http.h11_impl",
+    "uvicorn.lifespan.on",
+]
 
 analysis = Analysis(
     [str(PROJECT_ROOT / "main.py")],

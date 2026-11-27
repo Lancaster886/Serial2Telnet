@@ -144,6 +144,7 @@ def test_open_uses_config_kwargs_and_default_short_timeout() -> None:
         "xonxoff": False,
         "dsrdtr": False,
         "timeout": 0.1,
+        "write_timeout": 2.0,
     }
     assert worker.is_open
     worker.close()

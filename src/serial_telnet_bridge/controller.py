@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from .models import BridgeConfig, ServiceState, TelnetConfig
 from .serial_worker import SerialWorker
+from .sessions import Channel, SessionHub
 from .telnet_server import TelnetServer
 
 LOGGER = logging.getLogger(__name__)
@@ -40,11 +41,14 @@ class BridgeController(QObject):
         self,
         serial_worker_factory: SerialWorkerFactory = SerialWorker,
         telnet_server_factory: TelnetServerFactory = TelnetServer,
+        session_hub: SessionHub | None = None,
     ) -> None:
         super().__init__()
         self._serial_worker_factory = serial_worker_factory
         self._telnet_server_factory = telnet_server_factory
         self._lock = threading.RLock()
+        self._session_hub = session_hub
+        self._channel: Channel | None = None
         self._state = ServiceState.STOPPED
         self._generation = 0
         self._serial_worker: SerialWorker | None = None
@@ -118,6 +122,10 @@ class BridgeController(QObject):
             with self._lock:
                 self._serial_worker = serial_worker
                 self._telnet_server = telnet_server
+                if self._session_hub is not None:
+                    self._channel = self._session_hub.register(
+                        config, lambda data: self.write_for_session(generation, data)
+                    )
 
             serial_worker.open(
                 config.serial,
@@ -222,6 +230,8 @@ class BridgeController(QObject):
             generation = self._generation
             starting = self._state is ServiceState.STARTING
             self._state = ServiceState.STOPPING
+            if self._channel is not None:
+                self._channel.set_state("disconnected")
             if starting and self._startup_drain_thread is None:
                 cleanup_thread = None
             else:
@@ -263,6 +273,8 @@ class BridgeController(QObject):
             self._starting_client_data.clear()
             self._starting_client_count = None
             self._state = ServiceState.ERROR
+            if self._channel is not None:
+                self._channel.set_state("disconnected")
         self.state_changed.emit(ServiceState.ERROR, "启动失败")
         self.error_occurred.emit(user_message)
 
@@ -284,6 +296,8 @@ class BridgeController(QObject):
             self._rx_bytes += len(immutable_data)
             counters = (self._rx_bytes, self._tx_bytes)
             telnet_server = self._telnet_server
+            if self._channel is not None:
+                self._channel.feed(immutable_data)
 
         self._counters_refresh_signal.emit(generation, *counters)
         self.serial_data.emit(immutable_data)
@@ -298,6 +312,25 @@ class BridgeController(QObject):
                 "Telnet broadcast failed",
                 error,
             )
+
+    def write_for_session(self, generation: int, data: bytes) -> int:
+        """Write on the captured generation, returning actual TX bytes to MCP."""
+        with self._lock:
+            if generation != self._generation or self._state is not ServiceState.RUNNING:
+                raise RuntimeError("Bridge disconnected; attach again after manual restart")
+            worker = self._serial_worker
+        if worker is None:
+            raise RuntimeError("Serial port is not open")
+        try:
+            written = worker.write(data)
+        except Exception as error:
+            self._queue_runtime_error(generation, "serial", "Serial write failed", error)
+            raise
+        with self._lock:
+            if generation == self._generation:
+                self._tx_bytes += written
+                self._counters_refresh_signal.emit(generation, self._rx_bytes, self._tx_bytes)
+        return written
 
     def _handle_client_data(self, generation: int, data: bytes) -> None:
         immutable_data = bytes(data)
@@ -392,6 +425,8 @@ class BridgeController(QObject):
         with self._lock:
             if generation != self._generation or self._state is not ServiceState.RUNNING:
                 return
+            if self._channel is not None:
+                self._channel.set_state("running")
         self.runtime_changed.emit(serial_name, endpoint, command)
         self.state_changed.emit(ServiceState.RUNNING, "运行中")
 
@@ -442,6 +477,9 @@ class BridgeController(QObject):
         message: str,
         error: BaseException,
     ) -> None:
+        with self._lock:
+            if generation == self._generation and self._channel is not None:
+                self._channel.set_state("disconnected")
         LOGGER.error(
             "%s runtime error: %s",
             source,

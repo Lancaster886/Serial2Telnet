@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 
-from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtCore import QCoreApplication, Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 from serial.tools import list_ports
 
+from .controller import BridgeController
 from .logging_config import configure_logging
 from .main_window import MainWindow
+from .mcp_ui import McpManager
 from .resources import resource_path
+from .sessions import SessionHub
 from .settings import AppSettings
 
 ORGANIZATION_NAME = "SerialTelnetBridge"
@@ -34,12 +39,32 @@ def create_application(argv: Sequence[str] | None = None) -> QApplication:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Configure services, show the main window, and enter the Qt event loop."""
-    app = create_application(argv)
+    arguments = list(argv) if argv is not None else sys.argv
+    parser = argparse.ArgumentParser(description="串口 Telnet 桥接器 + MCP")
+    parser.add_argument("--mcp-port", type=int, help="覆盖已保存的 MCP 端口（仅本次运行）")
+    parser.add_argument("--no-mcp", action="store_true", help="不启动 MCP 服务")
+    options, qt_arguments = parser.parse_known_args(arguments[1:])
+    if options.mcp_port is not None and not 1 <= options.mcp_port <= 65535:
+        parser.error("--mcp-port 必须在 1 到 65535 之间")
+    app = create_application([arguments[0], *qt_arguments])
     log_directory = configure_logging()
+    hub = SessionHub()
+    settings = AppSettings()
+    config = settings.load_mcp()
+    if options.mcp_port is not None:
+        config = replace(config, port=options.mcp_port)
+    manager = McpManager(hub, settings, config)
     window = MainWindow(
-        settings_store=AppSettings(),
+        settings_store=settings,
         list_ports=list_ports.comports,
         log_directory=log_directory,
+        controller_factory=lambda: BridgeController(session_hub=hub),
+        mcp_manager=manager,
     )
+    if config.auto_start and not options.no_mcp:
+        QTimer.singleShot(0, manager.start)
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        hub.close()

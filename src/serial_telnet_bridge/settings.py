@@ -6,6 +6,8 @@ from collections.abc import Mapping
 
 from PySide6.QtCore import QSettings
 
+from .mcp_config import McpConfig
+
 
 class AppSettings:
     """Load and save bridge and UI values through an injectable ``QSettings``."""
@@ -38,6 +40,23 @@ class AppSettings:
 
     def load_geometry(self) -> bytes:
         return bytes(self._settings.value("window/geometry", b""))
+
+    def load_mcp(self) -> McpConfig:
+        return McpConfig(
+            host=self._settings.value("mcp/host", "127.0.0.1", type=str),
+            port=self._settings.value("mcp/port", 8765, type=int),
+            auth_enabled=self._read_bool("mcp/auth_enabled", False),
+            token=self._settings.value("mcp/token", "", type=str),
+            auto_start=self._read_bool("mcp/auto_start", True),
+        )
+
+    def save_mcp(self, config: McpConfig) -> None:
+        config.validate()
+        for key in ("host", "port", "auth_enabled", "token", "auto_start"):
+            self._settings.setValue(f"mcp/{key}", getattr(config, key))
+        self._settings.sync()
+        if self._settings.status() != QSettings.Status.NoError:
+            raise OSError("无法保存 MCP 配置。")
 
     def save_geometry(self, geometry: bytes) -> None:
         self._settings.setValue("window/geometry", geometry)

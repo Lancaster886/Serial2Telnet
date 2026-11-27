@@ -1,5 +1,7 @@
 # 串口 Telnet 桥接器
 
+**Linux 无 GUI 版**：支持 Debian、多路串口、Telnet、9 个 MCP 工具和 systemd。安装与 CH348 八路配置见 [Linux 服务版说明](docs/linux-headless.md)。基础 `pip install .` 不依赖 Qt；桌面环境使用 `pip install '.[gui]'`。
+
 一个 Windows 桌面工具：在一个窗口中把多个本地串口分别桥接成独立的 Telnet 服务，每个服务都支持多个客户端双向收发。
 
 ## 功能
@@ -10,6 +12,7 @@
 - Telnet 客户端常见的 `CRLF` 或标准 `CR NUL` 回车序列会在写入串口前归一为单个 `CR`，避免开发板 shell 将一次回车执行两次。
 - 界面显示串口输出、收发字节数、客户端数量和当前连接命令；支持复制命令、保存终端文本、自动滚动和打开日志目录。
 - 服务停止采用后台清理，避免在界面线程中等待网络或串口 I/O。
+- 内置本地 MCP 服务：AI 按 COM 口加入已启动的桥接，执行命令并等待回复、增量读取历史、按提示自动回复；你通过 Telnet 同步观察。
 
 ## 界面与使用方式
 
@@ -55,6 +58,47 @@ python -m pytest
 python -m ruff check src tests main.py
 ```
 
+## AI / MCP 接入
+
+程序启动时默认同时提供 **Streamable HTTP MCP** 服务：
+
+```text
+http://127.0.0.1:8765/mcp
+```
+
+主窗口右上角点击 **MCP 服务**，可以配置监听 IPv4 地址、端口、Bearer Token 认证，以及“随主程序自动启动”。默认仅监听本机回环地址。设置随当前 Windows 用户保存。
+
+- **保存配置**：保存下次启动使用的配置，不改变正在运行的服务。
+- **保存并启动 / 保存并重启**：保存并立即应用。
+- **启动 / 停止 MCP**：后台启停，不中断串口桥接和 Telnet；停止时结束已有 AI 会话。
+- **复制地址**：复制正在运行的 MCP 连接 URL。监听 `0.0.0.0` 时显示本机地址，其他电脑使用这台电脑的实际局域网 IP。
+- **Token**：支持生成、显示/隐藏、复制；启用后客户端须发送 `Authorization: Bearer <token>`，错误或缺失 Token 返回 HTTP 401。
+
+在 AI 客户端中添加该 URL 的远程/HTTP MCP 服务即可。底部状态栏常驻显示状态和地址；MCP 端口被占用不会影响 Telnet 桥接。
+
+使用顺序：
+
+1. 在界面选择 COM 口、配置串口参数并启动桥接。
+2. 使用 Telnet 连接该桥接，观察设备输出。
+3. 告诉 AI：“设备在 COM3，请使用串口 MCP 检查……”。AI 使用 `serial_list`、`serial_attach` 加入该桥接，串口不会被重新打开。
+4. AI 用 `serial_execute` 发送并等待回复，用 `serial_read` 读取历史或等待事件。
+5. AI 调用 `serial_detach` 成功并明确告知停止操作后，你再进行输入。退出 AI 会话不会关闭串口或 Telnet。
+
+更改 MCP 端口或禁用 MCP：
+
+```powershell
+python main.py --mcp-port 8766
+python main.py --no-mcp
+```
+
+打包后的 exe 也接受相同参数。MCP 与 Telnet 使用不同监听端口。
+
+串口工具、参数、完整交互示例及完成判定见 [MCP 使用说明](docs/mcp.md)。
+
+另提供 `file_probe`、`file_transfer`、`file_cleanup`，支持主备 WebDAV 中转、串口协议探测、Base64 分块兜底、校验和中转自动清理。主窗口 **文件传输** 配置服务。详见 [文件传输说明](docs/file-transfer.md)。
+
+确认设备为 POSIX shell 后，`serial_execute(execution_mode="posix")` 可返回真实退出码，并通过 `command_id` 在超时后继续跟踪，无需重发命令。`clean=true` 提供过滤 ANSI、规范化换行的可读输出，同时保留原始输出和字节游标。
+
 ## Telnet 客户端与防火墙
 
 在服务所在电脑上，可使用 Windows Telnet Client：
@@ -91,9 +135,9 @@ packaging\build_windows.bat
 
 ## 已知限制
 
-- 只提供 Telnet，不提供 TLS、认证、Web 管理、数据库或裸 TCP 模式。
+- 设备终端转发使用 Telnet；另提供可配置监听地址及 Bearer Token 的 MCP HTTP 服务。不提供 TLS、Telnet 认证、Web 管理、数据库或裸 TCP 转发模式。
 - 多个客户端均可写入串口，不做控制权仲裁；并发输入可能在设备侧交错。
-- 不自动修正设备的行结束符、不回显、不补历史数据，也不承诺无限自动重连。
+- 不自动修正设备的行结束符、不回显、不向 Telnet 补历史数据，也不承诺无限自动重连。MCP 保留每次桥接运行的最近 1 MiB 原始 RX 历史，溢出会报告丢失字节数。
 - Telnet 是明文协议。不要在不可信网络中暴露设备控制端口。
 - 本程序不是二进制终端或串口抓包器；界面文本展示可能无法保留非 UTF-8 字节的可视形式。
 
