@@ -51,12 +51,14 @@ device = "/dev/ttyCH9344USB7"
 telnet_host = "0.0.0.0"
 telnet_port = 11030
 
-[[webdav]]
-url = "http://dav.jttxc.cn:55544"
-username = "franwell"
-password_env = "STB_DAV_PRIMARY_PASSWORD"
-
-[[webdav]]
-url = "http://dav.relwl.com"
-username = "franwell"
-password_env = "STB_DAV_BACKUP_PASSWORD"
+# Optional: deploy your own WebDAV service, then uncomment and configure.
+# No WebDAV service or account is supplied with this application.
+# [[webdav]]
+# url = "https://dav.example.com"
+# username = "your-username"
+# password_env = "STB_DAV_PRIMARY_PASSWORD"
+#
+# [[webdav]]
+# url = "https://backup-dav.example.com"
+# username = "your-username"
+# password_env = "STB_DAV_BACKUP_PASSWORD"

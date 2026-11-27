@@ -5,8 +5,8 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE_VERSION = "0.3.0"
-WINDOWS_VERSION = (0, 3, 0, 0)
+RELEASE_VERSION = "0.4.0"
+WINDOWS_VERSION = (0, 4, 0, 0)
 
 
 def _windows_numeric_version(source: str, field: str) -> tuple[int, ...]:

@@ -33,8 +33,13 @@ sudo nano /etc/serial-telnet-bridge/credentials.env
 
 `mcp.allowed_hosts` 填入客户端使用的服务器实际 IP 或域名（不带端口），
 例如 `["192.168.1.10", "debian.lan"]`。`0.0.0.0` 是监听地址，不是客户端连接地址。
-凭据文件中填 MCP Token 和此前配置的两组 WebDAV 密码；发布包不包含密码。
-WebDAV 按配置顺序使用。
+凭据文件中填入自己生成的 MCP Token。
+发布包不提供 WebDAV 服务、地址或账号，默认不启用 WebDAV。
+需要网络文件中转时，请自行搭建支持 PUT、GET、DELETE 和 Basic 认证的 WebDAV 服务，
+确保主机和板端能访问，再取消示例 `[[webdav]]` 的注释，填写自己的 URL、用户名，
+并在凭据文件中设置对应密码。最多配置两个端点，按配置顺序使用。
+未配置 WebDAV 不影响串口、Telnet 和 MCP 命令操作；当前版本的文件传输会返回
+`webdav_unavailable`。串口兜底用于主机可访问已配置 WebDAV、而板端不能使用它的情况。
 
 ```sh
 sudo sh -c 'set -a; . /etc/serial-telnet-bridge/credentials.env; set +a; /opt/serial-telnet-bridge/venv/bin/serial-telnet-bridge --check-config'
@@ -78,4 +83,6 @@ python3 -m venv .venv
 提供 Linux PTY 集成测试，覆盖八路串口、真实 Telnet/MCP 通信及重连后旧会话隔离。
 已在 WSL Ubuntu x86_64、Python 3.12 的无 Qt 虚拟环境运行通过；还验证了单路故障隔离、
 文件清理接口，以及独立服务进程收到 SIGTERM 后释放监听端口。
-宿主机的 CH348 硬件和 Debian 驱动还需在目标机器验收，不以模拟端口替代实机结论。
+另已在 Debian 13 x86_64 / Python 3.13 上验证 CH348 八路打开、MCP/Telnet 访问、
+systemd 停止及启动，以及一路 Ingenic T33 的命令执行和 WebDAV 二进制双向传输。
+整机重启、CH348 物理拔插恢复尚未实测。

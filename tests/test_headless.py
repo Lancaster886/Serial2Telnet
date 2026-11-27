@@ -36,7 +36,7 @@ def test_eight_port_example_and_secrets(monkeypatch):
     config = load_config(Path("deploy/linux/config.example.toml"))
     assert len(config.bridges) == 8
     assert config.bridges[-1].telnet.port == 11030
-    assert config.endpoints[0].password == "example-secret"
+    assert config.endpoints == ()
     assert "example-secret" not in repr(config)
 
 
