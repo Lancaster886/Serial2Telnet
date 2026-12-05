@@ -2,6 +2,8 @@
 
 **Linux 无 GUI 版**：支持 Debian、多路串口、Telnet、9 个 MCP 工具和 systemd。安装与 CH348 八路配置见 [Linux 服务版说明](docs/linux-headless.md)。基础 `pip install .` 不依赖 Qt；桌面环境使用 `pip install '.[gui]'`。
 
+**Rust 桌面预览**：提供独立的原生窗口和串口–Telnet 桥接，构建和功能范围见 [Rust 预览说明](rust/README.md)。
+
 一个 Windows 桌面工具：在一个窗口中把多个本地串口分别桥接成独立的 Telnet 服务，每个服务都支持多个客户端双向收发。
 
 ## 功能

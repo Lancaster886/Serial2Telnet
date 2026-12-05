@@ -1,0 +1,15 @@
+[package]
+name = "serial-telnet-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bridge-core.workspace = true
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+encoding_rs = "0.8"
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+serialport = { version = "4.10", default-features = false }

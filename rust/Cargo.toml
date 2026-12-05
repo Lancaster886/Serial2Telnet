@@ -1,5 +1,5 @@
 [workspace]
-members = ["bridge-core"]
+members = ["bridge-core", "desktop"]
 resolver = "3"
 
 [workspace.package]
@@ -9,4 +9,5 @@ rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]
+bridge-core = { path = "bridge-core" }
 tokio = "1.52"
