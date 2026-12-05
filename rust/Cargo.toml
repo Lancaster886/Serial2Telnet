@@ -1,5 +1,5 @@
 [workspace]
-members = ["bridge-core", "desktop"]
+members = ["bridge-core", "desktop", "headless"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,12 @@
+[package]
+name = "serial-telnet-headless"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bridge-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+tokio = { workspace = true, features = ["signal"] }
+toml = { version = "0.9.12", default-features = false, features = ["parse", "serde", "std"] }
