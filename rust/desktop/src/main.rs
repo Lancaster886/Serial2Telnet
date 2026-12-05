@@ -15,6 +15,9 @@ use tokio::runtime::{Builder, Handle, Runtime};
 const TITLE: &str = "串口 Telnet 桥接器";
 const SETTINGS_KEY: &str = "bridges-v1";
 const REFRESH_INTERVAL: Duration = Duration::from_millis(50);
+const BAUD_RATES: [u32; 8] = [
+    9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600,
+];
 
 fn main() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
@@ -415,30 +418,45 @@ impl Tab {
             .spacing([10.0, 7.0])
             .show(ui, |ui| {
                 ui.label("串口");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.device)
-                            .hint_text("COM / /dev")
-                            .desired_width(136.0),
-                    );
-                    egui::ComboBox::from_id_salt("ports")
-                        .width(16.0)
-                        .selected_text("")
-                        .show_ui(ui, |ui| {
-                            if ports.is_empty() {
-                                ui.label("未发现串口，可手动输入");
-                            }
-                            for port in ports {
-                                ui.selectable_value(&mut self.config.device, port.clone(), port);
-                            }
-                        });
-                });
+                let selected = if self.config.device.is_empty() {
+                    "请选择串口"
+                } else {
+                    &self.config.device
+                };
+                egui::ComboBox::from_id_salt("ports")
+                    .width(156.0)
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        if ports.is_empty() {
+                            ui.label("未发现串口");
+                        }
+                        for port in ports {
+                            ui.selectable_value(&mut self.config.device, port.clone(), port);
+                        }
+                        ui.separator();
+                        ui.label("手动输入串口路径");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.device)
+                                .hint_text("COM4 / /dev/ttyUSB0"),
+                        );
+                    });
                 ui.label("波特率");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.baud_rate)
-                        .range(1..=u32::MAX)
-                        .speed(0),
-                );
+                egui::ComboBox::from_id_salt("baud")
+                    .selected_text(self.config.baud_rate.to_string())
+                    .show_ui(ui, |ui| {
+                        for baud in BAUD_RATES {
+                            ui.selectable_value(&mut self.config.baud_rate, baud, baud.to_string());
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("自定义");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.baud_rate)
+                                    .range(1..=u32::MAX)
+                                    .speed(0),
+                            );
+                        });
+                    });
                 ui.end_row();
                 ui.label("监听地址");
                 if ui
