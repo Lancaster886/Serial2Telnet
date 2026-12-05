@@ -16,7 +16,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     runtime::Handle,
-    sync::{broadcast, mpsc},
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, mpsc, oneshot, watch},
     task::{JoinError, JoinHandle},
     time::timeout,
 };
@@ -86,9 +86,70 @@ struct Shared {
 
 /// Owns a serial device and all Telnet connections until stopped or dropped.
 pub struct Bridge {
+    connection: BridgeConnection,
+    task: Option<JoinHandle<()>>,
+}
+
+/// Access to one bridge generation. This handle does not own the serial port.
+#[derive(Clone)]
+pub struct BridgeConnection {
+    config: Arc<BridgeConfig>,
     shared: Arc<Mutex<Shared>>,
     cancel: CancellationToken,
-    task: Option<JoinHandle<()>>,
+    input: mpsc::Sender<SerialWrite>,
+    rx_updates: watch::Sender<()>,
+    operation: Arc<AsyncMutex<()>>,
+}
+
+/// A caller's write lifetime. Closing it cancels queued writes and waits for a write in flight.
+pub struct SerialAccess {
+    cancel: CancellationToken,
+    writing: Arc<AsyncMutex<()>>,
+}
+
+impl SerialAccess {
+    pub fn new(parent: &CancellationToken) -> Self {
+        Self {
+            cancel: parent.child_token(),
+            writing: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub async fn close(&self) {
+        self.cancel.cancel();
+        let _writing = self.writing.lock().await;
+    }
+}
+
+pub(crate) struct SerialWrite {
+    bytes: Vec<u8>,
+    receipt: Option<WriteReceipt>,
+}
+
+struct WriteReceipt {
+    cancel: CancellationToken,
+    writing: Arc<AsyncMutex<()>>,
+    reply: oneshot::Sender<io::Result<usize>>,
+    _operation: Arc<OwnedMutexGuard<()>>,
+}
+
+/// One exclusive command on a bridge; a queued write retains it until serviced.
+pub struct SerialOperation<'a> {
+    connection: &'a BridgeConnection,
+    guard: Arc<OwnedMutexGuard<()>>,
+}
+
+impl From<Vec<u8>> for SerialWrite {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            receipt: None,
+        }
+    }
 }
 
 impl Bridge {
@@ -103,38 +164,37 @@ impl Bridge {
             },
             output: VecDeque::new(),
         }));
-        let cancel = CancellationToken::new();
-        let task = runtime.spawn(run(config, Arc::clone(&shared), cancel.clone()));
-        Self {
+        let (input, incoming) = mpsc::channel(QUEUE_CHUNKS);
+        let connection = BridgeConnection {
+            config: Arc::new(config),
             shared,
-            cancel,
+            cancel: CancellationToken::new(),
+            input,
+            rx_updates: watch::channel(()).0,
+            operation: Arc::new(AsyncMutex::new(())),
+        };
+        let task = runtime.spawn(run(connection.clone(), incoming));
+        Self {
+            connection,
             task: Some(task),
         }
     }
 
+    pub fn connection(&self) -> BridgeConnection {
+        self.connection.clone()
+    }
+
     pub fn status(&self) -> BridgeStatus {
-        self.shared.lock().unwrap().status.clone()
+        self.connection.status()
     }
 
     pub fn output_since(&self, offset: u64) -> Output {
-        let shared = self.shared.lock().unwrap();
-        let end = shared.status.rx_bytes;
-        let oldest = end - shared.output.len() as u64;
-        let start = offset.clamp(oldest, end);
-        Output {
-            start,
-            end,
-            bytes: shared
-                .output
-                .range((start - oldest) as usize..)
-                .copied()
-                .collect(),
-        }
+        self.connection.output_since(offset)
     }
 
     pub fn request_stop(&self) {
-        let mut shared = self.shared.lock().unwrap();
-        self.cancel.cancel();
+        let mut shared = self.connection.shared.lock().unwrap();
+        self.connection.cancel.cancel();
         if matches!(
             shared.status.state,
             BridgeState::Starting | BridgeState::Running(_)
@@ -157,26 +217,121 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.connection.cancel.cancel();
     }
 }
 
-async fn run(config: BridgeConfig, shared: Arc<Mutex<Shared>>, cancel: CancellationToken) {
+impl BridgeConnection {
+    pub fn config(&self) -> &BridgeConfig {
+        &self.config
+    }
+
+    pub fn status(&self) -> BridgeStatus {
+        self.shared.lock().unwrap().status.clone()
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub fn rx_updates(&self) -> watch::Receiver<()> {
+        self.rx_updates.subscribe()
+    }
+
+    pub fn output_since(&self, offset: u64) -> Output {
+        let shared = self.shared.lock().unwrap();
+        let end = shared.status.rx_bytes;
+        let oldest = end - shared.output.len() as u64;
+        let start = offset.clamp(oldest, end);
+        Output {
+            start,
+            end,
+            bytes: shared
+                .output
+                .range((start - oldest) as usize..)
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// Hold across a command and its response to reject overlapping MCP writes.
+    pub fn try_operation(&self) -> Option<SerialOperation<'_>> {
+        let guard = Arc::clone(&self.operation).try_lock_owned().ok()?;
+        Some(SerialOperation {
+            connection: self,
+            guard: Arc::new(guard),
+        })
+    }
+}
+
+impl SerialOperation<'_> {
+    /// Return bytes accepted by the host serial driver. An error can mean a partial write.
+    pub async fn write(&self, bytes: Vec<u8>, access: &SerialAccess) -> io::Result<usize> {
+        let bridge = self.connection;
+        if bridge.cancel.is_cancelled() || !matches!(bridge.status().state, BridgeState::Running(_))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "bridge disconnected",
+            ));
+        }
+        let cancel = access.cancel.child_token();
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let (reply, result) = oneshot::channel();
+        let receipt = WriteReceipt {
+            cancel,
+            writing: Arc::clone(&access.writing),
+            reply,
+            _operation: Arc::clone(&self.guard),
+        };
+        bridge
+            .input
+            .try_send(SerialWrite {
+                bytes,
+                receipt: Some(receipt),
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "serial write queue busy")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    io::Error::new(io::ErrorKind::NotConnected, "bridge disconnected")
+                }
+            })?;
+        result.await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "bridge disconnected during write",
+            )
+        })?
+    }
+}
+
+async fn run(connection: BridgeConnection, input: mpsc::Receiver<SerialWrite>) {
+    let _cancel_on_exit = connection.cancel.clone().drop_guard();
     let result = tokio::select! {
         biased;
-        () = cancel.cancelled() => Ok(()),
-        result = serve(config, &shared) => result,
+        () = connection.cancel.cancelled() => Ok(()),
+        result = serve(&connection, input) => result,
     };
     // The service future and all its I/O have been dropped before publishing the final state.
-    let mut shared = shared.lock().unwrap();
+    let mut shared = connection.shared.lock().unwrap();
     shared.status.clients = 0;
     shared.status.state = match result {
-        Err(error) if !cancel.is_cancelled() => BridgeState::Failed(error.to_string()),
+        Err(error) if !connection.cancel.is_cancelled() => BridgeState::Failed(error.to_string()),
         _ => BridgeState::Stopped,
     };
 }
 
-async fn serve(config: BridgeConfig, shared: &Mutex<Shared>) -> io::Result<()> {
+async fn serve(
+    connection: &BridgeConnection,
+    input: mpsc::Receiver<SerialWrite>,
+) -> io::Result<()> {
+    let config = &connection.config;
+    let shared = &connection.shared;
     if config.device.trim().is_empty() || config.baud_rate == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -206,13 +361,12 @@ async fn serve(config: BridgeConfig, shared: &Mutex<Shared>) -> io::Result<()> {
 
     let (read, write) = tokio::io::split(serial);
     let (to_clients, _) = broadcast::channel(QUEUE_CHUNKS);
-    let (to_serial, input) = mpsc::channel(QUEUE_CHUNKS);
     tokio::select! {
-        result = serial_read(read, &to_clients, shared) => result
+        result = serial_read(read, &to_clients, connection) => result
             .map_err(|error| io::Error::other(format!("Serial {} read: {error}", config.device))),
         result = serial_write(write, input, shared) => result
             .map_err(|error| io::Error::other(format!("Serial {} write: {error}", config.device))),
-        result = telnet::serve(listener, &to_clients, to_serial, |clients| {
+        result = telnet::serve(listener, &to_clients, connection.input.clone(), |clients| {
             shared.lock().unwrap().status.clients = clients;
         }) => result.map_err(|error| io::Error::other(format!("Telnet {address}: {error}"))),
     }
@@ -237,7 +391,7 @@ fn listen(address: SocketAddrV4) -> io::Result<TcpListener> {
 async fn serial_read(
     mut serial: impl AsyncRead + Unpin,
     to_clients: &broadcast::Sender<Bytes>,
-    shared: &Mutex<Shared>,
+    connection: &BridgeConnection,
 ) -> io::Result<()> {
     let mut buffer = [0; CHUNK_SIZE];
     loop {
@@ -250,12 +404,13 @@ async fn serial_read(
         }
         let data = &buffer[..size];
         {
-            let mut shared = shared.lock().unwrap();
+            let mut shared = connection.shared.lock().unwrap();
             let excess = (shared.output.len() + size).saturating_sub(OUTPUT_HISTORY_BYTES);
             shared.output.drain(..excess);
             shared.output.extend(data);
             shared.status.rx_bytes += size as u64;
         }
+        connection.rx_updates.send_replace(());
         if to_clients.receiver_count() != 0 {
             let _ = to_clients.send(telnet::escape(data));
         }
@@ -264,23 +419,51 @@ async fn serial_read(
 
 async fn serial_write(
     mut serial: impl AsyncWrite + Unpin,
-    mut input: mpsc::Receiver<Vec<u8>>,
+    mut input: mpsc::Receiver<SerialWrite>,
     shared: &Mutex<Shared>,
 ) -> io::Result<()> {
-    while let Some(data) = input.recv().await {
-        timeout(WRITE_TIMEOUT, async {
-            let mut remaining = data.as_slice();
+    while let Some(SerialWrite { bytes, receipt }) = input.recv().await {
+        let acknowledged = if let Some(receipt) = receipt {
+            let writing = receipt.writing.lock_owned().await;
+            if receipt.cancel.is_cancelled() {
+                let _ = receipt.reply.send(Err(io::ErrorKind::Interrupted.into()));
+                continue;
+            }
+            Some((receipt.reply, writing, receipt._operation))
+        } else {
+            None
+        };
+        let mut written = 0;
+        let result = timeout(WRITE_TIMEOUT, async {
+            let mut remaining = bytes.as_slice();
             while !remaining.is_empty() {
                 let size = serial.write(remaining).await?;
                 if size == 0 {
                     return Err(io::Error::from(io::ErrorKind::WriteZero));
                 }
                 shared.lock().unwrap().status.tx_bytes += size as u64;
+                written += size;
                 remaining = &remaining[size..];
             }
             Ok(())
         })
-        .await??;
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "serial write timed out",
+            ))
+        });
+        if let Some((reply, _writing, _operation)) = acknowledged {
+            let _ = reply.send(match &result {
+                Ok(()) => Ok(written),
+                Err(error) => Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}; {written} bytes confirmed before failure"),
+                )),
+            });
+        }
+        result?;
     }
     Ok(())
 }

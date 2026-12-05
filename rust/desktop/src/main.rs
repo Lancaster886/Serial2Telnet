@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod mcp;
+mod mcp_settings;
 mod terminal;
 
 use std::{
@@ -9,6 +11,7 @@ use std::{
 
 use bridge_core::{Bridge, BridgeConfig, BridgeState, DataBits, FlowControl, Parity, StopBits};
 use eframe::egui;
+use mcp_settings::McpSettings;
 use terminal::Terminal;
 use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -44,6 +47,7 @@ struct Desktop {
     next_id: u64,
     ports: Vec<String>,
     port_error: Option<String>,
+    mcp: McpSettings,
     runtime: Runtime,
 }
 
@@ -72,6 +76,7 @@ impl Desktop {
             tabs,
             ports: Vec::new(),
             port_error: None,
+            mcp: McpSettings::new(context.storage, runtime.handle()),
             runtime,
         };
         desktop.refresh_ports();
@@ -122,8 +127,9 @@ impl Desktop {
 }
 
 impl eframe::App for Desktop {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         self.refresh_tabs();
+        self.mcp.refresh(self.runtime.handle());
         egui::TopBottomPanel::top("tabs").show(context, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("＋ 新建桥接").clicked() {
@@ -132,6 +138,14 @@ impl eframe::App for Desktop {
                 if ui.button("刷新串口").clicked() {
                     self.refresh_ports();
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(format!("MCP 服务 · {}", self.mcp.status()))
+                        .clicked()
+                    {
+                        self.mcp.open();
+                    }
+                });
             });
             egui::ScrollArea::horizontal()
                 .id_salt("bridge-tabs")
@@ -159,10 +173,17 @@ impl eframe::App for Desktop {
                 tab.show(ui, &self.ports, self.runtime.handle())
             });
         });
-        if self
+        *self.mcp.bridges.write().unwrap() = self
             .tabs
             .iter()
-            .any(|tab| tab.bridge.is_some() || tab.closing)
+            .filter_map(|tab| tab.bridge.as_ref().map(Bridge::connection))
+            .collect();
+        self.mcp.show(context, self.runtime.handle(), frame);
+        if self.mcp.is_active()
+            || self
+                .tabs
+                .iter()
+                .any(|tab| tab.bridge.is_some() || tab.closing)
         {
             context.request_repaint_after(REFRESH_INTERVAL);
         }
@@ -176,6 +197,7 @@ impl eframe::App for Desktop {
             .map(|tab| &tab.config)
             .collect();
         eframe::set_value(storage, SETTINGS_KEY, &configs);
+        self.mcp.save(storage);
     }
 }
 
@@ -217,6 +239,7 @@ fn dropping_desktop_waits_for_active_bridge_to_release_resources() {
         next_id: 1,
         ports: Vec::new(),
         port_error: None,
+        mcp: McpSettings::new(None, runtime.handle()),
         runtime,
     });
     serialport::new(device, 115_200).open().unwrap();
@@ -229,6 +252,7 @@ impl Drop for Desktop {
         for bridge in self.tabs.iter().filter_map(|tab| tab.bridge.as_ref()) {
             bridge.request_stop();
         }
+        self.mcp.shutdown(&self.runtime);
         self.runtime.block_on(async {
             for bridge in self.tabs.iter_mut().filter_map(|tab| tab.bridge.as_mut()) {
                 let _ = bridge.stop().await;
@@ -426,26 +450,43 @@ impl Tab {
                 egui::ComboBox::from_id_salt("ports")
                     .width(156.0)
                     .selected_text(selected)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show_ui(ui, |ui| {
                         if ports.is_empty() {
                             ui.label("未发现串口");
                         }
                         for port in ports {
-                            ui.selectable_value(&mut self.config.device, port.clone(), port);
+                            if ui
+                                .selectable_value(&mut self.config.device, port.clone(), port)
+                                .clicked()
+                            {
+                                ui.close();
+                            }
                         }
                         ui.separator();
                         ui.label("手动输入串口路径");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.config.device)
+                                .desired_width(156.0)
                                 .hint_text("COM4 / /dev/ttyUSB0"),
                         );
                     });
                 ui.label("波特率");
                 egui::ComboBox::from_id_salt("baud")
                     .selected_text(self.config.baud_rate.to_string())
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show_ui(ui, |ui| {
                         for baud in BAUD_RATES {
-                            ui.selectable_value(&mut self.config.baud_rate, baud, baud.to_string());
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.baud_rate,
+                                    baud,
+                                    baud.to_string(),
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                            }
                         }
                         ui.separator();
                         ui.horizontal(|ui| {

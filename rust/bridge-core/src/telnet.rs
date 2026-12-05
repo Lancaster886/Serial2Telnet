@@ -9,7 +9,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{CHUNK_SIZE, WRITE_TIMEOUT};
+use crate::{CHUNK_SIZE, SerialWrite, WRITE_TIMEOUT};
 
 const MAX_CLIENTS: usize = 64;
 const IAC: u8 = 255;
@@ -30,7 +30,7 @@ const REMOTE_OPTIONS: &[u8] = &[SGA, BINARY, TERMINAL_TYPE, WINDOW_SIZE];
 pub(crate) async fn serve(
     listener: TcpListener,
     output: &broadcast::Sender<Bytes>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<SerialWrite>,
     on_count: impl Fn(usize),
 ) -> io::Result<()> {
     // Keep the connections inside this future so cancelling the bridge drops all sockets.
@@ -50,7 +50,7 @@ pub(crate) async fn serve(
 async fn client(
     socket: TcpStream,
     output: broadcast::Receiver<Bytes>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<SerialWrite>,
 ) {
     // A disconnect or a stalled connection only affects this client.
     let _ = forward(socket, output, input).await;
@@ -59,7 +59,7 @@ async fn client(
 async fn forward(
     mut socket: TcpStream,
     mut output: broadcast::Receiver<Bytes>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<SerialWrite>,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let (mut reader, mut writer) = socket.split();
@@ -74,7 +74,7 @@ async fn forward(
                     return Ok(());
                 }
                 let (serial, reply) = codec.decode(&buffer[..size]);
-                if !serial.is_empty() && input.try_send(serial).is_err() {
+                if !serial.is_empty() && input.try_send(serial.into()).is_err() {
                     return Ok(());
                 }
                 if !reply.is_empty() {

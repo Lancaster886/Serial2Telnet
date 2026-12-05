@@ -15,11 +15,22 @@ cargo run --locked --manifest-path rust/Cargo.toml -p serial-telnet-desktop
 cargo build --release --locked --manifest-path rust/Cargo.toml -p serial-telnet-desktop
 ```
 
-Windows 产物为 `rust/target/release/serial-telnet-desktop.exe`，可双击打开。选择或手动输入串口名（如 `COM4` 或 `/dev/ttyUSB0`），点击「启动桥接」，再以 Telnet 客户端连接窗口显示的地址。默认仅监听 `127.0.0.1:7000`。窗口显示串口输出；发送数据仍使用 Telnet 客户端。
+Windows 产物为 `rust/target/release/serial-telnet-desktop.exe`，可双击打开。点击「串口」框选择设备，也可以在下拉菜单中手动输入串口名（如 `COM4` 或 `/dev/ttyUSB0`）。「波特率」框提供常用选项和自定义值。点击「启动桥接」后，以 Telnet 客户端连接窗口显示的地址。默认 Telnet 地址为 `127.0.0.1:7000`。
 
 ```sh
 cargo test --locked --manifest-path rust/Cargo.toml --workspace
 ```
+
+## 桌面版 MCP 服务
+
+点击主窗口右上角的「MCP 服务」。默认配置为 `http://127.0.0.1:8765/mcp`，首次使用时点击「保存并启动」。客户端选择 **Streamable HTTP** 连接方式。
+
+- 「保存配置」仅保存设置；「保存并重启」应用新设置。启用「随桌面程序自动启动」后，下次打开程序会自动启动 MCP 服务。
+- 可设置监听 IPv4 地址、端口和 Bearer Token。监听非回环地址时必须启用 Token；客户端通过 `Authorization: Bearer <token>` 发送。Token 保存在当前用户的桌面配置中。
+- 支持 `serial_list`、`serial_attach`、`serial_read`、`serial_send`、`serial_execute` 和 `serial_detach`。先启动相应的串口桥接，再通过 `serial_attach` 连接；MCP 和 Telnet 使用同一个串口和同一份 RX 历史。
+- 停止或重启 MCP 会使旧会话失效，已有 Telnet 桥接继续运行。退出桌面程序时，两者都会停止。
+
+Rust 版目前支持 UTF-8、ASCII 和 Latin-1、文本和十六进制收发，以及 `serial_execute` 的原始命令模式（正则、静默或超时结束等待）。Python 版的 POSIX 退出码跟踪、条件触发发送、清理终端输出选项和文件传输尚未迁移。
 
 ## 运行 Linux 无界面版
 
@@ -56,4 +67,4 @@ rust/target/release/serial-telnet-headless --config ./config.toml
 
 ## 预览范围
 
-目前预览支持多路桥接、基本 Telnet 协商、常用串口参数和终端输出。MCP、文件传输、旧版配置导入以及 1.5 停止位、Mark/Space 校验和 DSR/DTR 流控仍需迁移。原 Python 服务配置中的 `[mcp]`、`[[webdav]]` 和 `service.state_directory` 在 Rust 无界面版中不受支持。两版使用同一串口时须先停止其中一个。
+目前预览支持多路桥接、基本 Telnet 协商、常用串口参数和终端输出。旧版配置导入以及 1.5 停止位、Mark/Space 校验和 DSR/DTR 流控仍需迁移。Rust 无界面版暂不提供 MCP，原 Python 服务配置中的 `[mcp]`、`[[webdav]]` 和 `service.state_directory` 不受支持。两版使用同一串口时须先停止其中一个。
