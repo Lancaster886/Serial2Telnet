@@ -116,6 +116,10 @@ impl McpSettings {
         }
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.service.is_some()
     }

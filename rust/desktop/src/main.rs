@@ -183,8 +183,10 @@ impl eframe::App for Desktop {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             let tab = &mut self.tabs[self.active];
-            ui.push_id(tab.id, |ui| {
-                tab.show(ui, &self.ports, self.runtime.handle())
+            ui.add_enabled_ui(!self.mcp.is_open(), |ui| {
+                ui.push_id(tab.id, |ui| {
+                    tab.show(ui, &self.ports, self.runtime.handle())
+                })
             });
         });
         *self.mcp.bridges.write().unwrap() = self
@@ -217,10 +219,11 @@ impl eframe::App for Desktop {
 
 #[cfg(all(test, unix))]
 #[test]
-fn dropping_desktop_waits_for_active_bridge_to_release_resources() {
+fn focused_terminal_writes_to_pty_and_desktop_drop_releases_bridge() {
     use serialport::{SerialPort, TTYPort};
+    use std::io::Read;
 
-    let (_master, slave) = TTYPort::pair().unwrap();
+    let (mut master, slave) = TTYPort::pair().unwrap();
     let device = slave.name().unwrap();
     drop(slave);
     let runtime = Builder::new_multi_thread()
@@ -247,6 +250,53 @@ fn dropping_desktop_waits_for_active_bridge_to_release_resources() {
         .await
         .unwrap()
     });
+    // Drive the real terminal widget. Text must reach the PTY only after the
+    // output area is clicked; Enter and the native copy shortcut are serial bytes.
+    let ctx = egui::Context::default();
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 610.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| tab.show(ui, &[], runtime.handle()));
+        });
+    };
+    frame(vec![egui::Event::Text("ignored".into())]);
+    let pos = egui::pos2(200.0, 460.0);
+    for pressed in [true, false] {
+        frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    let key_press = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(vec![
+        egui::Event::Text("pwq".into()),
+        key_press(egui::Key::Backspace),
+        egui::Event::Paste("d".into()),
+        key_press(egui::Key::Enter),
+        egui::Event::Copy,
+    ]);
+    master.set_timeout(Duration::from_secs(2)).unwrap();
+    let mut received = [0; 7];
+    master.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"pwq\x7fd\r\x03");
     drop(Desktop {
         tabs: vec![tab],
         active: 0,
@@ -283,6 +333,7 @@ struct Tab {
     id: u64,
     config: BridgeConfig,
     address: String,
+    port: String,
     bridge: Option<Bridge>,
     closing: bool,
     follow: bool,
@@ -296,6 +347,7 @@ impl Tab {
         Self {
             id,
             address: config.listen.ip().to_string(),
+            port: config.listen.port().to_string(),
             config,
             bridge: None,
             closing: false,
@@ -338,8 +390,12 @@ impl Tab {
             self.error = Some("请输入有效的 IPv4 监听地址。".into());
             return;
         };
+        let Ok(port) = self.port.trim().parse::<u16>() else {
+            self.error = Some("Telnet 端口必须在 0 到 65535 之间（0 为自动分配）。".into());
+            return;
+        };
         self.config.device = self.config.device.trim().to_owned();
-        self.config.listen.set_ip(ip);
+        self.config.listen = SocketAddrV4::new(ip, port);
         self.error = None;
         self.terminal = Terminal::default();
         self.cursor = 0;
@@ -349,6 +405,35 @@ impl Tab {
     fn show(&mut self, ui: &mut egui::Ui, ports: &[String], handle: &Handle) {
         ui.add_enabled_ui(self.bridge.is_none() && !self.closing, |ui| {
             self.show_config(ui, ports)
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Telnet 监听地址");
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.address).desired_width(130.0))
+                .changed()
+                && let Ok(address) = self.address.trim().parse()
+            {
+                self.config.listen.set_ip(address);
+            }
+            ui.label("端口");
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.port).desired_width(60.0))
+                .on_hover_text("0 为自动分配端口")
+                .changed()
+                && let Ok(port) = self.port.trim().parse()
+            {
+                self.config.listen.set_port(port);
+            }
+            if let Some(bridge) = &self.bridge
+                && matches!(bridge.status().state, BridgeState::Running(_))
+            {
+                let listen = bridge.connection().config().listen;
+                if self.address.trim().parse().ok() != Some(*listen.ip())
+                    || self.port.trim().parse().ok() != Some(listen.port())
+                {
+                    ui.weak("停止后重新启动桥接以应用更改");
+                }
+            }
         });
         ui.horizontal(|ui| {
             match &self.bridge {
@@ -410,7 +495,7 @@ impl Tab {
         }
         ui.separator();
         ui.horizontal(|ui| {
-            ui.strong("串口输出");
+            ui.strong("串口终端");
             if let Some(bridge) = &self.bridge {
                 let status = bridge.status();
                 ui.label(format!(
@@ -426,8 +511,30 @@ impl Tab {
                 self.terminal.clear();
             }
         });
-        egui::Frame::new()
-            .fill(ui.visuals().extreme_bg_color)
+        let running = self
+            .bridge
+            .as_ref()
+            .is_some_and(|b| matches!(b.status().state, BridgeState::Running(_)));
+        let input_id = ui.make_persistent_id("terminal-input");
+        let focused = running && ui.memory(|m| m.has_focus(input_id));
+        ui.small(if focused {
+            "正在输入 · Enter 回车 · Ctrl+C 中断 · Ctrl+V 粘贴"
+        } else if running {
+            "点击终端可直接输入"
+        } else {
+            "启动桥接后可点击终端直接输入"
+        });
+        let screen = egui::Frame::new()
+            .fill(egui::Color32::from_rgb(19, 28, 40))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                if focused {
+                    egui::Color32::from_rgb(85, 155, 240)
+                } else {
+                    egui::Color32::from_gray(62)
+                },
+            ))
+            .corner_radius(6)
             .inner_margin(8)
             .show(ui, |ui| {
                 let line_height = ui.text_style_height(&egui::TextStyle::Monospace);
@@ -440,14 +547,52 @@ impl Tab {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(if line.is_empty() { " " } else { line })
-                                        .monospace(),
+                                        .monospace()
+                                        .color(egui::Color32::from_rgb(224, 235, 248)),
                                 )
                                 .extend()
                                 .selectable(false),
                             );
                         }
-                    });
-            });
+                    })
+                    .inner_rect
+            })
+            .inner;
+        if running && ui.is_enabled() {
+            let response = ui
+                .interact(screen, input_id, egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::Text);
+            if response.clicked() {
+                response.request_focus();
+            }
+            if response.has_focus() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        input_id,
+                        egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        },
+                    )
+                });
+                if !response.gained_focus() && !egui::Popup::is_any_open(ui.ctx()) {
+                    let bytes = ui.input_mut(|input| terminal::take_input(&mut input.events));
+                    if !bytes.is_empty()
+                        && let Some(bridge) = &self.bridge
+                    {
+                        if bytes.len() > 65536 {
+                            self.error = Some("输入超过 64 KiB，未发送。".into());
+                        } else if let Err(error) = bridge.queue_input(bytes) {
+                            self.error = Some(format!("本次输入未发送：{error}"));
+                        }
+                    }
+                }
+            }
+        } else {
+            ui.memory_mut(|m| m.surrender_focus(input_id));
+        }
     }
 
     fn show_config(&mut self, ui: &mut egui::Ui, ports: &[String]) {
@@ -513,67 +658,56 @@ impl Tab {
                         });
                     });
                 ui.end_row();
-                ui.label("监听地址");
-                if ui
-                    .add(egui::TextEdit::singleline(&mut self.address).desired_width(136.0))
-                    .changed()
-                    && let Ok(address) = self.address.trim().parse()
-                {
-                    self.config.listen.set_ip(address);
-                }
-                ui.label("Telnet 端口");
-                let mut port = self.config.listen.port();
-                if ui
-                    .add(egui::DragValue::new(&mut port).range(1..=u16::MAX).speed(0))
-                    .changed()
-                {
-                    self.config.listen.set_port(port);
-                }
-                ui.end_row();
-                ui.label("数据位");
-                choose(
-                    ui,
-                    "data",
-                    &mut self.config.data_bits,
-                    &[
-                        (DataBits::Five, "5"),
-                        (DataBits::Six, "6"),
-                        (DataBits::Seven, "7"),
-                        (DataBits::Eight, "8"),
-                    ],
-                );
-                ui.label("停止位");
-                choose(
-                    ui,
-                    "stop",
-                    &mut self.config.stop_bits,
-                    &[(StopBits::One, "1"), (StopBits::Two, "2")],
-                );
-                ui.end_row();
-                ui.label("校验");
-                choose(
-                    ui,
-                    "parity",
-                    &mut self.config.parity,
-                    &[
-                        (Parity::None, "无"),
-                        (Parity::Even, "偶校验"),
-                        (Parity::Odd, "奇校验"),
-                    ],
-                );
-                ui.label("流控");
-                choose(
-                    ui,
-                    "flow",
-                    &mut self.config.flow_control,
-                    &[
-                        (FlowControl::None, "无"),
-                        (FlowControl::Hardware, "RTS/CTS"),
-                        (FlowControl::Software, "XON/XOFF"),
-                    ],
-                );
-                ui.end_row();
             });
+        egui::CollapsingHeader::new("串口设置").show(ui, |ui| {
+            egui::Grid::new("serial-settings")
+                .num_columns(4)
+                .show(ui, |ui| {
+                    ui.label("数据位");
+                    choose(
+                        ui,
+                        "data",
+                        &mut self.config.data_bits,
+                        &[
+                            (DataBits::Five, "5"),
+                            (DataBits::Six, "6"),
+                            (DataBits::Seven, "7"),
+                            (DataBits::Eight, "8"),
+                        ],
+                    );
+                    ui.label("停止位");
+                    choose(
+                        ui,
+                        "stop",
+                        &mut self.config.stop_bits,
+                        &[(StopBits::One, "1"), (StopBits::Two, "2")],
+                    );
+                    ui.end_row();
+                    ui.label("校验");
+                    choose(
+                        ui,
+                        "parity",
+                        &mut self.config.parity,
+                        &[
+                            (Parity::None, "无"),
+                            (Parity::Even, "偶校验"),
+                            (Parity::Odd, "奇校验"),
+                        ],
+                    );
+                    ui.label("流控");
+                    choose(
+                        ui,
+                        "flow",
+                        &mut self.config.flow_control,
+                        &[
+                            (FlowControl::None, "无"),
+                            (FlowControl::Hardware, "RTS/CTS"),
+                            (FlowControl::Software, "XON/XOFF"),
+                        ],
+                    );
+                    ui.end_row();
+                });
+        });
     }
 }
 

@@ -17,6 +17,10 @@ cargo build --release --locked --manifest-path rust/Cargo.toml -p serial-telnet-
 
 Windows 产物为 `rust/target/release/serial-telnet-desktop.exe`，可双击打开。点击「串口」框选择设备，也可以在下拉菜单中手动输入串口名（如 `COM4` 或 `/dev/ttyUSB0`）。「波特率」框提供常用选项和自定义值。点击「启动桥接」后，以 Telnet 客户端连接窗口显示的地址。默认 Telnet 地址为 `127.0.0.1:7000`。
 
+主界面可以直接编辑 Telnet 监听 IPv4 和端口。运行中修改不会踢掉已有客户端；停止并重新启动该标签的桥接后，新设置生效。端口填 `0` 可自动分配，连接命令会显示实际端口。
+
+无需另开 Telnet 客户端：连接后点击深色「串口终端」即可直接操作设备。输入逐键发送，Enter 发送回车，Ctrl+C 发送中断字符，Ctrl+V 粘贴文本；复制请用「复制输出」。显示内容来自设备回显，密码等不回显的输入不会在本地显示。终端适合简单命令行操作，暂不提供全屏终端仿真。
+
 ```sh
 cargo test --locked --manifest-path rust/Cargo.toml --workspace
 ```

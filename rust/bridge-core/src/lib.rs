@@ -192,6 +192,20 @@ impl Bridge {
         self.connection.output_since(offset)
     }
 
+    /// Queue interactive input on this running bridge, in the same FIFO as Telnet input.
+    pub fn queue_input(&self, bytes: Vec<u8>) -> io::Result<()> {
+        if !matches!(self.status().state, BridgeState::Running(_)) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        self.connection
+            .input
+            .try_send(bytes.into())
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::NotConnected.into(),
+            })
+    }
+
     pub fn request_stop(&self) {
         let mut shared = self.connection.shared.lock().unwrap();
         self.connection.cancel.cancel();
