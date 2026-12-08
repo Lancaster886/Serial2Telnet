@@ -16,10 +16,12 @@
 
 ![Windows 桌面版](docs/design/desktop-windows.png)
 
+请把桌面版解压到可写目录。串口、Telnet 和 MCP 设置保存在可执行文件同级的 **`Serial2Telnet.ron`**。退出程序后可复制整个目录迁移，升级时替换可执行文件即可保留设置。配置可能含 MCP Token 和 WebDAV 密码，请勿随程序转发给他人。
+
 Linux 无界面版可用 `--list-ports` 枚举设备，用 `--config ./config.example.toml --check-config` 检查配置。需要常驻时，安装步骤见 [systemd 部署](deploy/linux/README.md)。
 
 ## 从 v0.4 升级
 
 当前源码的桌面版可读取 v0.4 的串口、MCP 和 WebDAV 设置；已有 Rust 配置可从「MCP 设置 → 从 v0.4 导入配置」手动导入。先停止旧版桥接，避免两个程序争用串口。Linux 无界面版在指定 `[mcp]` 时启用与桌面相同的 MCP 和文件传输服务。**已发布的 v0.5.0 不含这些兼容更新**。详见[构建和兼容性说明](rust/README.md)。
 
-详见 [构建、串口操作、MCP 与配置说明](rust/README.md) 和 [v0.5.0 发布说明](docs/releases/v0.5.0.md)。
+详见 [构建、串口操作、MCP 与配置说明](rust/README.md) 和 [v0.6.0 发布说明](docs/releases/v0.6.0.md)。

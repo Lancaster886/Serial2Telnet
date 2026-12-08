@@ -45,7 +45,7 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
     pub webdav: Vec<Endpoint>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub state_directory: Option<std::path::PathBuf>,
 }
 

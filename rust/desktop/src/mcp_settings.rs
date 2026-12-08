@@ -94,7 +94,7 @@ impl McpSettings {
             .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY))
             .or(legacy)
             .unwrap_or_default();
-        saved.state_directory = eframe::storage_dir("serial-telnet-bridge-rust");
+        saved.state_directory = crate::desktop_files::program_directory().ok();
         let mut settings = Self {
             bridges: Bridges::default(),
             form: saved.clone(),

@@ -36,6 +36,14 @@ const BAUD_RATES: [u32; 8] = [
 ];
 
 fn main() -> eframe::Result {
+    let settings_path = desktop_files::settings_path().map_err(|error| {
+        tinyfiledialogs::message_box_ok(
+            TITLE,
+            &error.to_string(),
+            tinyfiledialogs::MessageBoxIcon::Error,
+        );
+        eframe::Error::AppCreation(error.into())
+    })?;
     let viewport = egui::ViewportBuilder::default()
         .with_app_id("serial-telnet-bridge-rust")
         .with_inner_size([1200.0, 736.0])
@@ -56,6 +64,7 @@ fn main() -> eframe::Result {
         TITLE,
         eframe::NativeOptions {
             viewport,
+            persistence_path: Some(settings_path),
             ..Default::default()
         },
         Box::new(|context| {

@@ -27,10 +27,12 @@ cargo test --locked --manifest-path rust/Cargo.toml --workspace
 
 ## 桌面版 MCP 服务
 
+桌面配置保存在可执行文件旁的 `Serial2Telnet.ron`，不依赖启动时的工作目录。桌面日志放在同级 `logs/`，WebDAV 待清理记录放在 `dav-pending/`。升级时保留这些文件和目录；搬迁前先退出程序。要沿用 v0.5.0 的桌面设置，可在首次启动前手动复制旧 `app.ron` 至新程序目录，命名为 `Serial2Telnet.ron`。Windows 旧文件在 `%APPDATA%\serial-telnet-bridge-rust\data\`；Linux 在 `${XDG_DATA_HOME:-$HOME/.local/share}/serial-telnet-bridge-rust/`。
+
 点击主窗口右上角的「MCP 设置」。默认配置为 `http://127.0.0.1:8765/mcp`，首次使用时点击「保存并启动」。客户端选择 **Streamable HTTP** 连接方式。
 
 - 「保存配置」仅保存设置；「保存并重启」应用新设置。启用「随桌面程序自动启动」后，下次打开程序会自动启动 MCP 服务。
-- 可设置监听 IPv4 地址、端口和 Bearer Token。监听非回环地址时必须启用 Token；客户端通过 `Authorization: Bearer <token>` 发送。Token 保存在当前用户的桌面配置中。
+- 可设置监听 IPv4 地址、端口和 Bearer Token。监听非回环地址时必须启用 Token；客户端通过 `Authorization: Bearer <token>` 发送。Token 和已填写的 WebDAV 凭据保存在程序旁的桌面配置文件中。
 - 支持 `serial_list`、`serial_attach`、`serial_read`、`serial_send`、`serial_execute` 和 `serial_detach`。先启动相应的串口桥接，再通过 `serial_attach` 连接；MCP 和 Telnet 使用同一个串口和同一份 RX 历史。
 - 停止或重启 MCP 会使旧会话失效，已有 Telnet 桥接继续运行。退出桌面程序时，两者都会停止。
 
