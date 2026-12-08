@@ -282,6 +282,65 @@ impl eframe::App for Desktop {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn serial_settings_allows_consecutive_edits_until_dismissed() {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let mut tab = Tab::new(0, default_config(7000));
+    let ctx = egui::Context::default();
+    let mut render = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 610.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| tab.show(ui, &[], runtime.handle()));
+            },
+        )
+    };
+    let click = |pos, pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let text_position = |frame: &egui::FullOutput, label: &str| {
+        frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+    };
+    for label in ["串口设置", "7", "2", "偶校验", "RTS/CTS"] {
+        render(vec![]);
+        let frame = render(vec![]);
+        let pos =
+            text_position(&frame, label).unwrap_or_else(|| panic!("missing control: {label}"));
+        render(click(pos, true));
+        render(click(pos, false));
+    }
+    assert!(text_position(&render(vec![]), "偶校验").is_some());
+    let outside = egui::pos2(250.0, 500.0);
+    render(click(outside, true));
+    render(click(outside, false));
+    assert!(text_position(&render(vec![]), "偶校验").is_none());
+    assert_eq!(tab.config.data_bits, DataBits::Seven);
+    assert_eq!(tab.config.stop_bits, StopBits::Two);
+    assert_eq!(tab.config.parity, Parity::Even);
+    assert_eq!(tab.config.flow_control, FlowControl::Hardware);
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn focused_terminal_writes_to_pty_and_desktop_drop_releases_bridge() {
@@ -656,9 +715,14 @@ impl Tab {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let button = action(ui, Icon::Settings, "串口设置", "串口设置", ICON);
-                egui::Popup::menu(&button).show(|ui| {
-                    ui.add_enabled_ui(editable, |ui| self.show_serial_settings(ui));
-                });
+                egui::Popup::from_toggle_button_response(&button)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.add_enabled_ui(editable, |ui| self.show_serial_settings(ui));
+                        if !editable {
+                            ui.weak("断开桥接后可修改串口设置");
+                        }
+                    });
             });
         });
         ui.add_space(10.0);
@@ -930,12 +994,11 @@ impl Tab {
 
     fn show_serial_settings(&mut self, ui: &mut egui::Ui) {
         egui::Grid::new("serial-settings")
-            .num_columns(4)
+            .num_columns(2)
             .show(ui, |ui| {
                 ui.label("数据位");
                 choose(
                     ui,
-                    "data",
                     &mut self.config.data_bits,
                     &[
                         (DataBits::Five, "5"),
@@ -944,10 +1007,10 @@ impl Tab {
                         (DataBits::Eight, "8"),
                     ],
                 );
+                ui.end_row();
                 ui.label("停止位");
                 choose(
                     ui,
-                    "stop",
                     &mut self.config.stop_bits,
                     &[(StopBits::One, "1"), (StopBits::Two, "2")],
                 );
@@ -955,7 +1018,6 @@ impl Tab {
                 ui.label("校验");
                 choose(
                     ui,
-                    "parity",
                     &mut self.config.parity,
                     &[
                         (Parity::None, "无"),
@@ -963,10 +1025,10 @@ impl Tab {
                         (Parity::Odd, "奇校验"),
                     ],
                 );
+                ui.end_row();
                 ui.label("流控");
                 choose(
                     ui,
-                    "flow",
                     &mut self.config.flow_control,
                     &[
                         (FlowControl::None, "无"),
@@ -979,18 +1041,12 @@ impl Tab {
     }
 }
 
-fn choose<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, value: &mut T, choices: &[(T, &str)]) {
-    let selected = choices
-        .iter()
-        .find(|(option, _)| option == value)
-        .map_or("", |(_, label)| *label);
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(selected)
-        .show_ui(ui, |ui| {
-            for &(option, label) in choices {
-                ui.selectable_value(value, option, label);
-            }
-        });
+fn choose<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, choices: &[(T, &str)]) {
+    ui.horizontal(|ui| {
+        for &(option, label) in choices {
+            ui.selectable_value(value, option, label);
+        }
+    });
 }
 
 fn load_fonts(context: &egui::Context) {
