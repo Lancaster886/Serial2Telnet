@@ -20,4 +20,4 @@
 
 Linux 无界面版可用 `--list-ports` 枚举设备，用 `--config ./config.example.toml --check-config` 检查配置。需要常驻时，安装步骤见 [systemd 部署](deploy/linux/README.md)。
 
-详见 [构建、串口操作、MCP 与配置说明](rust/README.md) 和 [v0.6.0 发布说明](docs/releases/v0.6.0.md)。
+详见 [构建、串口操作、MCP 与配置说明](rust/README.md) 和 [v0.5.0 发布说明](docs/releases/v0.5.0.md)。

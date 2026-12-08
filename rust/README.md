@@ -27,7 +27,7 @@ cargo test --locked --manifest-path rust/Cargo.toml --workspace
 
 ## 桌面版 MCP 服务
 
-桌面配置保存在可执行文件旁的 `Serial2Telnet.ron`，不依赖启动时的工作目录。桌面日志放在同级 `logs/`，WebDAV 待清理记录放在 `dav-pending/`。升级时保留这些文件和目录；搬迁前先退出程序。要沿用 v0.5.0 的桌面设置，可在首次启动前手动复制旧 `app.ron` 至新程序目录，命名为 `Serial2Telnet.ron`。Windows 旧文件在 `%APPDATA%\serial-telnet-bridge-rust\data\`；Linux 在 `${XDG_DATA_HOME:-$HOME/.local/share}/serial-telnet-bridge-rust/`。
+桌面配置保存在可执行文件旁的 `Serial2Telnet.ron`，不依赖启动时的工作目录。桌面日志放在同级 `logs/`，WebDAV 待清理记录放在 `dav-pending/`。升级时保留这些文件和目录；搬迁前先退出程序。如果之前的 Rust 构建将配置保存为 `app.ron`，可在首次启动前将其复制到新程序目录并改名为 `Serial2Telnet.ron`。Windows 旧文件在 `%APPDATA%\serial-telnet-bridge-rust\data\`；Linux 在 `${XDG_DATA_HOME:-$HOME/.local/share}/serial-telnet-bridge-rust/`。
 
 点击主窗口右上角的「MCP 设置」。默认配置为 `http://127.0.0.1:8765/mcp`，首次使用时点击「保存并启动」。客户端选择 **Streamable HTTP** 连接方式。
 

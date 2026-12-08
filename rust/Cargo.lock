@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-core"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "serial-mcp"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "serial-telnet-desktop"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "bridge-core",
  "eframe",
@@ -2958,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "serial-telnet-headless"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "bridge-core",
  "serde",
