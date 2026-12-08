@@ -64,8 +64,6 @@ pub(crate) struct McpSettings {
     error: Option<String>,
     service: Option<Service>,
     restart: Option<Config>,
-    import: Option<crate::legacy::Profiles>,
-    import_confirmed: bool,
     startup_port: Option<u16>,
 }
 
@@ -79,20 +77,13 @@ struct Service {
 }
 
 impl McpSettings {
-    #[cfg(all(test, unix))]
-    pub(crate) fn new(storage: Option<&dyn eframe::Storage>, runtime: &Handle) -> Self {
-        Self::with_legacy(storage, runtime, None, StartupOptions::default())
-    }
-
-    pub(crate) fn with_legacy(
+    pub(crate) fn new(
         storage: Option<&dyn eframe::Storage>,
         runtime: &Handle,
-        legacy: Option<Config>,
         options: StartupOptions,
     ) -> Self {
         let mut saved: Config = storage
             .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY))
-            .or(legacy)
             .unwrap_or_default();
         saved.state_directory = crate::desktop_files::program_directory().ok();
         let mut settings = Self {
@@ -105,8 +96,6 @@ impl McpSettings {
             error: None,
             service: None,
             restart: None,
-            import: None,
-            import_confirmed: false,
             startup_port: options.port,
         };
         if settings.saved.auto_start && !options.skip_auto_start {
@@ -366,17 +355,6 @@ impl McpSettings {
                                 });
                             }
                         });
-                        if ui.button("从 v0.4 导入配置…").clicked() {
-                            self.import=crate::legacy::load();
-                            if self.import.is_none(){self.error=Some("未找到可读取的 v0.4 用户配置。".into());}
-                        }
-                        if let Some(import)=&self.import {
-                            ui.label(format!("找到 {} 路桥接。导入会添加不重复的桥接，并将旧 MCP 和 WebDAV 设置填入表单。",import.tabs.len()));
-                            ui.horizontal(|ui|{
-                                if ui.button("确认导入").clicked(){self.import_confirmed=true;}
-                                if ui.button("取消").clicked(){self.import=None;}
-                            });
-                        }
                         if let Some(error) = &self.error {
                             ui.colored_label(ui.visuals().error_fg_color, error);
                         }
@@ -410,7 +388,7 @@ impl McpSettings {
                     if save || apply {
                         match self.validated_form() {
                             Ok(config) => {
-                                self.startup_port=None;
+                                self.startup_port = None;
                                 self.saved = config;
                                 if let Some(storage) = frame.storage_mut() {
                                     self.save(storage);
@@ -429,22 +407,6 @@ impl McpSettings {
         if modal.should_close() {
             self.open = false;
         }
-        if !self.open {
-            self.import = None;
-        }
-    }
-
-    pub(crate) fn take_import(&mut self) -> Option<Vec<(bridge_core::BridgeConfig, bool)>> {
-        if !std::mem::take(&mut self.import_confirmed) {
-            return None;
-        }
-        let mut import = self.import.take()?;
-        import.mcp.state_directory = self.saved.state_directory.clone();
-        self.host = import.mcp.host.to_string();
-        self.port = import.mcp.port.to_string();
-        self.form = import.mcp;
-        self.error = None;
-        Some(import.tabs)
     }
 
     fn validated_form(&self) -> Result<Config, &'static str> {

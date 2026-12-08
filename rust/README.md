@@ -19,7 +19,7 @@ Windows 产物为 `rust/target/release/serial-telnet-desktop.exe`，可双击打
 
 主界面可以直接编辑 Telnet 监听 IPv4 和端口。运行中修改不会踢掉已有客户端；停止并重新启动该标签的桥接后，新设置生效。端口填 `0` 可自动分配，连接命令会显示实际端口。
 
-无需另开 Telnet 客户端：连接后点击深色「串口终端」即可直接操作设备。输入逐键发送，Enter 发送回车，Ctrl+C 发送中断字符，Ctrl+V 粘贴文本；复制请用「复制输出」，清空输出请右键点击「串口终端」标题。显示内容来自设备回显，密码等不回显的输入不会在本地显示。终端适合简单命令行操作，暂不提供全屏终端仿真。
+无需另开 Telnet 客户端：连接后点击深色「串口终端」即可直接操作设备。输入逐键发送，Enter 发送回车，Ctrl+C 发送中断字符，Ctrl+V 粘贴文本；复制请用「复制输出」，右键「串口终端」标题可保存文本、打开日志目录或清空输出。显示内容来自设备回显，密码等不回显的输入不会在本地显示。终端适合简单命令行操作，暂不提供全屏终端仿真。
 
 ```sh
 cargo test --locked --manifest-path rust/Cargo.toml --workspace
@@ -76,8 +76,6 @@ rust/target/release/serial-telnet-headless --config ./config.toml
 ```
 
 ## 与 v0.4 的兼容性
-
-没有 Rust 配置时，桌面版尝试从 Windows 当前用户注册表或 Linux 用户的 Qt `.conf` 导入 v0.4 串口、Telnet、自动滚动、MCP 和 WebDAV 设置。已有 Rust 配置时可在 MCP 设置中显式导入：添加没有的桥接，原有桥接继续运行，MCP 表单需保存后才生效。不会迁移窗口位置或历史日志。右键「串口终端」标题可保存当前终端文本、打开日志目录或清空输出。
 
 Mark/Space 校验和 1.5 停止位由系统串口接口设置，取决于驱动支持；1.5 停止位需要 5 数据位。DSR/DTR 硬件握手支持 Windows；Linux 不会将它静默替换成无流控。
 

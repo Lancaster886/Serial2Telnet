@@ -2,7 +2,6 @@
 
 mod controls;
 mod desktop_files;
-mod legacy;
 use serial_mcp as mcp;
 mod mcp_settings;
 mod terminal;
@@ -91,37 +90,14 @@ impl Desktop {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let stored: Option<Vec<BridgeConfig>> = context
+        let mut configs: Vec<BridgeConfig> = context
             .storage
-            .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY));
-        let legacy = if stored.is_none()
-            || context
-                .storage
-                .is_some_and(|s| s.get_string("mcp-service-v1").is_none())
-        {
-            legacy::load()
-        } else {
-            None
-        };
+            .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY))
+            .unwrap_or_default();
         let follows: Vec<bool> = context
             .storage
             .and_then(|s| eframe::get_value(s, "follow-v1"))
-            .unwrap_or_else(|| {
-                if stored.is_none() {
-                    legacy
-                        .as_ref()
-                        .map(|l| l.tabs.iter().map(|(_, f)| *f).collect())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
-            });
-        let mut configs = stored.unwrap_or_else(|| {
-            legacy
-                .as_ref()
-                .map(|l| l.tabs.iter().map(|(c, _)| c.clone()).collect())
-                .unwrap_or_default()
-        });
+            .unwrap_or_default();
         if configs.is_empty() {
             configs.push(default_config(7000));
         }
@@ -166,10 +142,9 @@ impl Desktop {
             tabs,
             ports: Vec::new(),
             port_error: None,
-            mcp: McpSettings::with_legacy(
+            mcp: McpSettings::new(
                 context.storage,
                 runtime.handle(),
-                legacy.map(|l| l.mcp),
                 mcp_settings::StartupOptions::parse(
                     std::env::args_os()
                         .skip(1)
@@ -312,17 +287,6 @@ impl eframe::App for Desktop {
             .filter_map(|tab| tab.bridge.as_ref().map(Bridge::connection))
             .collect();
         self.mcp.show(context, self.runtime.handle(), frame);
-        if let Some(profiles) = self.mcp.take_import() {
-            for (config, follow) in profiles {
-                if self.tabs.iter().any(|t| t.config == config && !t.closing) {
-                    continue;
-                }
-                let mut tab = Tab::new(self.next_id, config);
-                tab.follow = follow;
-                self.next_id += 1;
-                self.tabs.push(tab);
-            }
-        }
         if self.mcp.is_active()
             || self
                 .tabs
@@ -500,7 +464,7 @@ fn focused_terminal_writes_to_pty_and_desktop_drop_releases_bridge() {
         next_id: 1,
         ports: Vec::new(),
         port_error: None,
-        mcp: McpSettings::new(None, runtime.handle()),
+        mcp: McpSettings::new(None, runtime.handle(), Default::default()),
         runtime,
     });
     serialport::new(device, 115_200).open().unwrap();
