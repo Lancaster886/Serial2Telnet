@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 bridge-core.workspace = true
+serial-mcp.workspace = true
+tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }
 tokio = { workspace = true, features = ["signal"] }
 toml = { version = "0.9.12", default-features = false, features = ["parse", "serde", "std"] }

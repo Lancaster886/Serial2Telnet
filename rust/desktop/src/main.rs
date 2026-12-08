@@ -1,7 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod controls;
-mod mcp;
+mod desktop_files;
+mod legacy;
+use serial_mcp as mcp;
 mod mcp_settings;
 mod terminal;
 #[cfg(windows)]
@@ -80,17 +82,48 @@ impl Desktop {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let mut configs: Vec<BridgeConfig> = context
+        let stored: Option<Vec<BridgeConfig>> = context
             .storage
-            .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY))
-            .unwrap_or_default();
+            .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY));
+        let legacy = if stored.is_none()
+            || context
+                .storage
+                .is_some_and(|s| s.get_string("mcp-service-v1").is_none())
+        {
+            legacy::load()
+        } else {
+            None
+        };
+        let follows: Vec<bool> = context
+            .storage
+            .and_then(|s| eframe::get_value(s, "follow-v1"))
+            .unwrap_or_else(|| {
+                if stored.is_none() {
+                    legacy
+                        .as_ref()
+                        .map(|l| l.tabs.iter().map(|(_, f)| *f).collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            });
+        let mut configs = stored.unwrap_or_else(|| {
+            legacy
+                .as_ref()
+                .map(|l| l.tabs.iter().map(|(c, _)| c.clone()).collect())
+                .unwrap_or_default()
+        });
         if configs.is_empty() {
             configs.push(default_config(7000));
         }
         let tabs: Vec<_> = configs
             .into_iter()
             .enumerate()
-            .map(|(id, config)| Tab::new(id as u64, config))
+            .map(|(id, config)| {
+                let mut t = Tab::new(id as u64, config);
+                t.follow = follows.get(id).copied().unwrap_or(true);
+                t
+            })
             .collect();
         load_fonts(&context.egui_ctx);
         context.egui_ctx.set_theme(egui::Theme::Light);
@@ -124,10 +157,11 @@ impl Desktop {
             tabs,
             ports: Vec::new(),
             port_error: None,
-            mcp: McpSettings::new(context.storage, runtime.handle()),
+            mcp: McpSettings::with_legacy(context.storage, runtime.handle(), legacy.map(|l| l.mcp)),
             runtime,
         };
         desktop.refresh_ports();
+        desktop_files::log("桌面程序启动");
         Ok(desktop)
     }
 
@@ -260,6 +294,17 @@ impl eframe::App for Desktop {
             .filter_map(|tab| tab.bridge.as_ref().map(Bridge::connection))
             .collect();
         self.mcp.show(context, self.runtime.handle(), frame);
+        if let Some(profiles) = self.mcp.take_import() {
+            for (config, follow) in profiles {
+                if self.tabs.iter().any(|t| t.config == config && !t.closing) {
+                    continue;
+                }
+                let mut tab = Tab::new(self.next_id, config);
+                tab.follow = follow;
+                self.next_id += 1;
+                self.tabs.push(tab);
+            }
+        }
         if self.mcp.is_active()
             || self
                 .tabs
@@ -278,6 +323,16 @@ impl eframe::App for Desktop {
             .map(|tab| &tab.config)
             .collect();
         eframe::set_value(storage, SETTINGS_KEY, &configs);
+        eframe::set_value(
+            storage,
+            "follow-v1",
+            &self
+                .tabs
+                .iter()
+                .filter(|t| !t.closing)
+                .map(|t| t.follow)
+                .collect::<Vec<_>>(),
+        );
         self.mcp.save(storage);
     }
 }
@@ -501,6 +556,10 @@ impl Tab {
             self.error = Some(error);
         }
         if finished {
+            desktop_files::log(&format!(
+                "桥接结束 {}：{:?}",
+                self.config.device, self.error
+            ));
             self.bridge = None;
         }
     }
@@ -523,6 +582,10 @@ impl Tab {
         self.error = None;
         self.terminal = Terminal::default();
         self.cursor = 0;
+        desktop_files::log(&format!(
+            "启动桥接 {} -> {}",
+            self.config.device, self.config.listen
+        ));
         self.bridge = Some(Bridge::start(self.config.clone(), handle));
     }
 
@@ -636,15 +699,19 @@ impl Tab {
                 Parity::None => 'N',
                 Parity::Even => 'E',
                 Parity::Odd => 'O',
+                Parity::Mark => 'M',
+                Parity::Space => 'S',
             };
             let stop = match self.config.stop_bits {
-                StopBits::One => 1,
-                StopBits::Two => 2,
+                StopBits::One => "1",
+                StopBits::OnePointFive => "1.5",
+                StopBits::Two => "2",
             };
             let flow = match self.config.flow_control {
                 FlowControl::None => "无流控",
                 FlowControl::Hardware => "RTS/CTS",
                 FlowControl::Software => "XON/XOFF",
+                FlowControl::DsrDtr => "DSR/DTR",
             };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.colored_label(
@@ -794,8 +861,23 @@ impl Tab {
                             )
                             .sense(egui::Sense::click()),
                         )
-                        .on_hover_text("右键可清空输出");
+                        .on_hover_text("右键：保存终端文本、打开日志目录或清空输出");
                     title.context_menu(|ui| {
+                        if ui.button("保存终端文本…").clicked() {
+                            if let Some(path) =
+                                tinyfiledialogs::save_file_dialog("保存终端文本", "terminal.txt")
+                                && let Err(e) = std::fs::write(path, self.terminal.contents())
+                            {
+                                self.error = Some(format!("保存失败：{e}"));
+                            }
+                            ui.close();
+                        }
+                        if ui.button("打开日志目录").clicked() {
+                            if let Err(e) = desktop_files::open_logs() {
+                                self.error = Some(format!("无法打开日志目录：{e}"));
+                            }
+                            ui.close();
+                        }
                         if ui.button("清空输出").clicked() {
                             self.terminal.clear();
                             ui.close();
@@ -1012,7 +1094,11 @@ impl Tab {
                 choose(
                     ui,
                     &mut self.config.stop_bits,
-                    &[(StopBits::One, "1"), (StopBits::Two, "2")],
+                    &[
+                        (StopBits::One, "1"),
+                        (StopBits::OnePointFive, "1.5"),
+                        (StopBits::Two, "2"),
+                    ],
                 );
                 ui.end_row();
                 ui.label("校验");
@@ -1023,6 +1109,8 @@ impl Tab {
                         (Parity::None, "无"),
                         (Parity::Even, "偶校验"),
                         (Parity::Odd, "奇校验"),
+                        (Parity::Mark, "Mark"),
+                        (Parity::Space, "Space"),
                     ],
                 );
                 ui.end_row();
@@ -1034,6 +1122,8 @@ impl Tab {
                         (FlowControl::None, "无"),
                         (FlowControl::Hardware, "RTS/CTS"),
                         (FlowControl::Software, "XON/XOFF"),
+                        #[cfg(windows)]
+                        (FlowControl::DsrDtr, "DSR/DTR"),
                     ],
                 );
                 ui.end_row();

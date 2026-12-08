@@ -20,6 +20,6 @@ Linux 无界面版可用 `--list-ports` 枚举设备，用 `--config ./config.ex
 
 ## 从 v0.4 升级
 
-v0.5 起以 Rust 版为主。旧 Python 配置不会自动导入，请按新示例重新配置，并在启动新版桥接前释放旧版占用的串口。无界面版目前只提供 Telnet；依赖无界面 MCP、文件传输或旧串口参数的用户可继续使用 [v0.4.0](https://github.com/Lancaster886/Serial2Telnet/releases/tag/v0.4.0)。
+当前源码的桌面版可读取 v0.4 的串口、MCP 和 WebDAV 设置；已有 Rust 配置可从「MCP 设置 → 从 v0.4 导入配置」手动导入。先停止旧版桥接，避免两个程序争用串口。Linux 无界面版在指定 `[mcp]` 时启用与桌面相同的 MCP 和文件传输服务。**已发布的 v0.5.0 不含这些兼容更新**。详见[构建和兼容性说明](rust/README.md)。
 
 详见 [构建、串口操作、MCP 与配置说明](rust/README.md) 和 [v0.5.0 发布说明](docs/releases/v0.5.0.md)。

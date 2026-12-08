@@ -12,6 +12,7 @@ use serde::Deserialize;
 pub(crate) struct Config {
     pub(crate) bridges: Vec<BridgeConfig>,
     pub(crate) reconnect: Option<Duration>,
+    pub(crate) mcp: Option<serial_mcp::Config>,
 }
 
 #[derive(Deserialize)]
@@ -19,19 +20,69 @@ pub(crate) struct Config {
 struct FileConfig {
     #[serde(default)]
     service: Service,
+    mcp: Option<Mcp>,
+    #[serde(default)]
+    webdav: Vec<Dav>,
     bridges: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mcp {
+    host: Option<Ipv4Addr>,
+    port: Option<u16>,
+    token: Option<String>,
+    token_env: Option<String>,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+}
+
+impl Mcp {
+    fn resolve(self) -> Result<serial_mcp::Config, String> {
+        let token = match (self.token, self.token_env) {
+            (Some(_), Some(_)) => return Err("use only one of mcp.token and mcp.token_env".into()),
+            (_, Some(key)) => std::env::var(&key)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .ok_or("missing MCP token environment variable")?,
+            (token, None) => token.unwrap_or_default(),
+        };
+        let defaults = serial_mcp::Config::default();
+        let mcp = serial_mcp::Config {
+            host: self.host.unwrap_or(defaults.host),
+            port: self.port.unwrap_or(defaults.port),
+            auth_enabled: !token.is_empty(),
+            token,
+            allowed_hosts: self.allowed_hosts,
+            ..defaults
+        };
+        mcp.validate()?;
+        Ok(mcp)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Service {
     reconnect_seconds: u64,
+    state_directory: Option<std::path::PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dav {
+    url: String,
+    #[serde(default)]
+    username: String,
+    password: Option<String>,
+    password_env: Option<String>,
 }
 
 impl Default for Service {
     fn default() -> Self {
         Self {
             reconnect_seconds: 5,
+            state_directory: None,
         }
     }
 }
@@ -81,20 +132,25 @@ impl Entry {
         };
         config.stop_bits = match self.stopbits.unwrap_or(1.0) {
             1.0 => StopBits::One,
+            1.5 if config.data_bits == DataBits::Five => StopBits::OnePointFive,
             2.0 => StopBits::Two,
-            _ => return Err("stopbits must be 1 or 2".into()),
+            _ => return Err("stopbits must be 1, 1.5 (with 5 data bits), or 2".into()),
         };
         config.parity = match self.parity.as_deref().unwrap_or("N") {
             "N" => Parity::None,
             "E" => Parity::Even,
             "O" => Parity::Odd,
-            _ => return Err("parity must be N, E, or O".into()),
+            "M" => Parity::Mark,
+            "S" => Parity::Space,
+            _ => return Err("parity must be N, E, O, M, or S".into()),
         };
         config.flow_control = match self.flow_control.as_deref().unwrap_or("none") {
             "none" => FlowControl::None,
             "rtscts" => FlowControl::Hardware,
             "xonxoff" => FlowControl::Software,
-            _ => return Err("flow_control must be none, rtscts, or xonxoff".into()),
+            "dsrdtr" if cfg!(windows) => FlowControl::DsrDtr,
+            "dsrdtr" => return Err("DSR/DTR hardware flow control requires Windows".into()),
+            _ => return Err("flow_control must be none, rtscts, xonxoff, or dsrdtr".into()),
         };
         Ok(config)
     }
@@ -143,7 +199,51 @@ fn parse(source: &str) -> Result<Config, String> {
         }
         bridges.push(bridge);
     }
-    Ok(Config { bridges, reconnect })
+    let mut mcp = file.mcp.map(Mcp::resolve).transpose()?;
+    if !file.webdav.is_empty() && mcp.is_none() {
+        return Err("[[webdav]] requires [mcp]".into());
+    }
+    if let Some(m) = &mut mcp {
+        let dir = file
+            .service
+            .state_directory
+            .unwrap_or_else(|| "/var/lib/serial-telnet-bridge".into());
+        if !dir.is_absolute() {
+            return Err("state_directory must be absolute".into());
+        }
+        m.state_directory = Some(dir);
+        for e in file.webdav {
+            let password = match (e.password, e.password_env) {
+                (Some(_), Some(_)) => return Err("specify only password or password_env".into()),
+                (_, Some(key)) => std::env::var(key)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("missing WebDAV password environment variable")?,
+                (p, None) => p.unwrap_or_default(),
+            };
+            m.webdav.push(serial_mcp::Endpoint {
+                url: e.url,
+                username: e.username,
+                password,
+            });
+        }
+        m.validate()?;
+    }
+    if let Some(service) = &mcp
+        && bridges.iter().any(|b| {
+            b.listen.port() == service.port
+                && (b.listen.ip().is_unspecified()
+                    || service.host.is_unspecified()
+                    || *b.listen.ip() == service.host)
+        })
+    {
+        return Err("MCP listener conflicts with a Telnet listener".into());
+    }
+    Ok(Config {
+        bridges,
+        reconnect,
+        mcp,
+    })
 }
 
 #[cfg(test)]

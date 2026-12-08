@@ -9,6 +9,8 @@
 
 ## 可选：部署为 systemd 服务
 
+需要 MCP 时，在 TOML 中添加 `[mcp]`。`token_env` 和 `password_env` 引用进程环境变量；systemd 服务可从 `/etc/serial-telnet-bridge/credentials.env` 读取 `变量名=值`。手动运行 `--check-config`（包括安装脚本中的预检查）时也要向该进程提供这些变量。若配置文件中没有 `[mcp]`，只启动 Telnet。
+
 适用于带 `dialout` 用户组的 Debian / Ubuntu 系统。若已安装旧版服务，先停止 `serial-telnet-bridge` 并备份旧配置，根据新示例迁移 `/etc/serial-telnet-bridge/config.toml`。安装脚本会检查并保留已有配置，不兼容时会退出。
 
 ```sh

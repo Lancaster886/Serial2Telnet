@@ -1,6 +1,8 @@
+mod dav;
 #[cfg(test)]
 mod tests;
 mod tools;
+pub use dav::Endpoint;
 
 use std::{
     io,
@@ -30,15 +32,21 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type Bridges = Arc<RwLock<Vec<BridgeConnection>>>;
+pub type Bridges = Arc<RwLock<Vec<BridgeConnection>>>;
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct Config {
-    pub(crate) host: Ipv4Addr,
-    pub(crate) port: u16,
-    pub(crate) auth_enabled: bool,
-    pub(crate) token: String,
-    pub(crate) auto_start: bool,
+pub struct Config {
+    pub host: Ipv4Addr,
+    pub port: u16,
+    pub auth_enabled: bool,
+    pub token: String,
+    pub auto_start: bool,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub webdav: Vec<Endpoint>,
+    #[serde(default)]
+    pub state_directory: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -49,16 +57,19 @@ impl Default for Config {
             auth_enabled: false,
             token: String::new(),
             auto_start: false,
+            allowed_hosts: Vec::new(),
+            webdav: Vec::new(),
+            state_directory: None,
         }
     }
 }
 
 impl Config {
-    pub(crate) fn address(&self) -> SocketAddrV4 {
+    pub fn address(&self) -> SocketAddrV4 {
         SocketAddrV4::new(self.host, self.port)
     }
 
-    pub(crate) fn url(&self) -> String {
+    pub fn url(&self) -> String {
         let host = if self.host.is_unspecified() {
             Ipv4Addr::LOCALHOST
         } else {
@@ -67,7 +78,21 @@ impl Config {
         format!("http://{host}:{}/mcp", self.port)
     }
 
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.webdav.len() > 2 {
+            return Err("最多配置两个 WebDAV 服务");
+        }
+        for endpoint in &self.webdav {
+            endpoint.validate()?;
+        }
+        if self.allowed_hosts.iter().any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        }) {
+            return Err("allowed_hosts must contain bare IPv4 addresses or DNS names");
+        }
         if self.port == 0 {
             return Err("监听端口必须在 1–65535 之间。");
         }
@@ -89,7 +114,7 @@ impl Config {
     }
 }
 
-pub(crate) async fn serve(
+pub async fn serve(
     config: Config,
     bridges: Bridges,
     cancel: CancellationToken,
@@ -109,12 +134,15 @@ async fn serve_listener(
     cancel: CancellationToken,
     ready: tokio::sync::oneshot::Sender<()>,
 ) -> io::Result<()> {
-    let hub = Arc::new(tools::Hub::new(bridges, cancel.clone()));
+    let dav = dav::Store::new(config.webdav, config.state_directory)?;
+    let hub = Arc::new(tools::Hub::new(bridges, cancel.clone(), dav));
     let mut transport = StreamableHttpServerConfig::default()
         .enforce_origin_validation()
         .with_max_request_body_bytes(512 * 1024)
         .with_cancellation_token(cancel.clone());
-    if config.host.is_unspecified() {
+    if !config.allowed_hosts.is_empty() {
+        transport.allowed_hosts.extend(config.allowed_hosts);
+    } else if config.host.is_unspecified() {
         // A wildcard listener uses strong bearer authentication and rejects browser origins.
         transport = transport.disable_allowed_hosts();
     } else {

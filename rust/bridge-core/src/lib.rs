@@ -1,5 +1,6 @@
 //! In-process serial-to-Telnet bridges. Each handle owns one running bridge.
 
+mod line_settings;
 mod telnet;
 
 use std::{
@@ -22,14 +23,15 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub use serialport::{DataBits, FlowControl, Parity, SerialPortInfo, StopBits, available_ports};
+pub use line_settings::{FlowControl, Parity, StopBits};
+pub use serialport::{DataBits, SerialPortInfo, available_ports};
 
 const OUTPUT_HISTORY_BYTES: usize = 256 * 1024;
 const QUEUE_CHUNKS: usize = 128;
 const CHUNK_SIZE: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct BridgeConfig {
     pub device: String,
     pub baud_rate: u32,
@@ -354,14 +356,8 @@ async fn serve(
     }
     let listener = listen(config.listen)
         .map_err(|error| io::Error::other(format!("Telnet {}: {error}", config.listen)))?;
-    let serial = tokio_serial::SerialStream::open(
-        &serialport::new(&config.device, config.baud_rate)
-            .data_bits(config.data_bits)
-            .stop_bits(config.stop_bits)
-            .parity(config.parity)
-            .flow_control(config.flow_control),
-    )
-    .map_err(|error| io::Error::other(format!("Serial {}: {error}", config.device)))?;
+    let serial = line_settings::open(config)
+        .map_err(|error| io::Error::other(format!("Serial {}: {error}", config.device)))?;
     let std::net::SocketAddr::V4(address) = listener.local_addr()? else {
         unreachable!("the listener was bound to an IPv4 address");
     };

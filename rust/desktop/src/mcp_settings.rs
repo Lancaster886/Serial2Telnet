@@ -27,6 +27,8 @@ pub(crate) struct McpSettings {
     error: Option<String>,
     service: Option<Service>,
     restart: Option<Config>,
+    import: Option<crate::legacy::Profiles>,
+    import_confirmed: bool,
 }
 
 struct Service {
@@ -39,10 +41,21 @@ struct Service {
 }
 
 impl McpSettings {
+    #[cfg(all(test, unix))]
     pub(crate) fn new(storage: Option<&dyn eframe::Storage>, runtime: &Handle) -> Self {
-        let saved: Config = storage
+        Self::with_legacy(storage, runtime, None)
+    }
+
+    pub(crate) fn with_legacy(
+        storage: Option<&dyn eframe::Storage>,
+        runtime: &Handle,
+        legacy: Option<Config>,
+    ) -> Self {
+        let mut saved: Config = storage
             .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY))
+            .or(legacy)
             .unwrap_or_default();
+        saved.state_directory = eframe::storage_dir("serial-telnet-bridge-rust");
         let mut settings = Self {
             bridges: Bridges::default(),
             form: saved.clone(),
@@ -53,6 +66,8 @@ impl McpSettings {
             error: None,
             service: None,
             restart: None,
+            import: None,
+            import_confirmed: false,
         };
         if settings.saved.auto_start {
             settings.start(settings.saved.clone(), runtime);
@@ -288,6 +303,38 @@ impl McpSettings {
                                 );
                                 ui.end_row();
                             });
+                        ui.collapsing("文件传输 · WebDAV", |ui| {
+                            self.form.webdav.resize_with(2, Default::default);
+                            for (i, ep) in self.form.webdav.iter_mut().enumerate() {
+                                ui.push_id(i, |ui| {
+                                    ui.label(if i == 0 { "主服务" } else { "备用服务" });
+                                    ui.horizontal(|ui| {
+                                        ui.label("地址");
+                                        ui.add(controls::text_field(&mut ep.url, 285.0));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("用户");
+                                        ui.add(controls::text_field(&mut ep.username, 135.0));
+                                        ui.label("密码");
+                                        ui.add(
+                                            controls::text_field(&mut ep.password, 135.0)
+                                                .password(true),
+                                        );
+                                    });
+                                });
+                            }
+                        });
+                        if ui.button("从 v0.4 导入配置…").clicked() {
+                            self.import=crate::legacy::load();
+                            if self.import.is_none(){self.error=Some("未找到可读取的 v0.4 用户配置。".into());}
+                        }
+                        if let Some(import)=&self.import {
+                            ui.label(format!("找到 {} 路桥接。导入会添加不重复的桥接，并将旧 MCP 和 WebDAV 设置填入表单。",import.tabs.len()));
+                            ui.horizontal(|ui|{
+                                if ui.button("确认导入").clicked(){self.import_confirmed=true;}
+                                if ui.button("取消").clicked(){self.import=None;}
+                            });
+                        }
                         if let Some(error) = &self.error {
                             ui.colored_label(ui.visuals().error_fg_color, error);
                         }
@@ -339,6 +386,22 @@ impl McpSettings {
         if modal.should_close() {
             self.open = false;
         }
+        if !self.open {
+            self.import = None;
+        }
+    }
+
+    pub(crate) fn take_import(&mut self) -> Option<Vec<(bridge_core::BridgeConfig, bool)>> {
+        if !std::mem::take(&mut self.import_confirmed) {
+            return None;
+        }
+        let mut import = self.import.take()?;
+        import.mcp.state_directory = self.saved.state_directory.clone();
+        self.host = import.mcp.host.to_string();
+        self.port = import.mcp.port.to_string();
+        self.form = import.mcp;
+        self.error = None;
+        Some(import.tabs)
     }
 
     fn validated_form(&self) -> Result<Config, &'static str> {
@@ -347,7 +410,7 @@ impl McpSettings {
             .trim()
             .parse()
             .map_err(|_| "请输入有效的 IPv4 监听地址。")?;
-        let config = Config {
+        let mut config = Config {
             host,
             port: self
                 .port
@@ -358,6 +421,7 @@ impl McpSettings {
                 .ok_or("端口必须在 1 到 65535 之间。")?,
             ..self.form.clone()
         };
+        config.webdav.retain(|ep| !ep.url.trim().is_empty());
         config.validate()?;
         Ok(config)
     }

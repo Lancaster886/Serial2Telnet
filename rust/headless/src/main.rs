@@ -107,6 +107,23 @@ async fn serve(config: config::Config) -> io::Result<()> {
     let shutdown = tokio::signal::ctrl_c();
 
     let handle = Handle::current();
+    let bridges = serial_mcp::Bridges::default();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut service = if let Some(mcp) = config.mcp {
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serial_mcp::serve(
+            mcp,
+            bridges.clone(),
+            cancel.clone(),
+            ready,
+        ));
+        if started.await.is_err() {
+            return task.await?;
+        }
+        Some(task)
+    } else {
+        None
+    };
     let mut slots: Vec<_> = config
         .bridges
         .into_iter()
@@ -124,14 +141,22 @@ async fn serve(config: config::Config) -> io::Result<()> {
         tokio::select! {
             biased;
             result = &mut shutdown => break result,
+            result = async { service.as_mut().unwrap().await }, if service.is_some() => {
+                service = None;
+                break result.map_err(io::Error::other).and_then(|r| r);
+            }
             _ = tick.tick() => {
                 let now = Instant::now();
                 for slot in &mut slots {
                     slot.poll(&handle, now, config.reconnect);
                 }
+                if service.is_some() {
+                    *bridges.write().unwrap() = slots.iter().filter_map(|slot| slot.bridge.as_ref().map(Bridge::connection)).collect();
+                }
             }
         }
     };
+    cancel.cancel();
     for bridge in slots.iter().filter_map(|slot| slot.bridge.as_ref()) {
         bridge.request_stop();
     }
@@ -139,6 +164,9 @@ async fn serve(config: config::Config) -> io::Result<()> {
         if let Err(error) = bridge.stop().await {
             eprintln!("Bridge stopped unexpectedly: {error}");
         }
+    }
+    if let Some(task) = service {
+        task.await??;
     }
     result
 }

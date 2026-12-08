@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::Bridges;
+mod transfer;
+use transfer::TransferArgs;
 
 const MAX_SESSIONS: usize = 128;
 const MAX_BYTES: usize = 65_536;
@@ -33,6 +35,7 @@ pub(super) struct Hub {
     bridges: Bridges,
     cancel: CancellationToken,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    dav: super::dav::Store,
 }
 
 struct Session {
@@ -41,14 +44,42 @@ struct Session {
     cursor: AsyncMutex<u64>,
     encoding: Encoding,
     newline: Newline,
+    command: Mutex<Option<CommandRecord>>,
+}
+
+#[derive(Clone)]
+struct CommandRecord {
+    id: String,
+    start: u64,
+    completion: Arc<std::sync::OnceLock<(u8, u64)>>,
+}
+
+impl CommandRecord {
+    fn new(id: String, start: u64) -> Self {
+        Self {
+            id,
+            start,
+            completion: Default::default(),
+        }
+    }
+    fn marker(&self, text: &str) -> Option<(u8, usize)> {
+        let prefix = format!("\n__MCP_{}:", self.id);
+        let start = text.find(&prefix)? + prefix.len();
+        let end = start + text[start..].find('\n')?;
+        Some((
+            text[start..end].trim_end_matches('\r').parse().ok()?,
+            end + 1,
+        ))
+    }
 }
 
 impl Hub {
-    pub(super) fn new(bridges: Bridges, cancel: CancellationToken) -> Self {
+    pub(super) fn new(bridges: Bridges, cancel: CancellationToken, dav: super::dav::Store) -> Self {
         Self {
             bridges,
             cancel,
             sessions: Mutex::default(),
+            dav,
         }
     }
 
@@ -97,6 +128,8 @@ enum Encoding {
     Ascii,
     #[serde(rename = "latin-1")]
     Latin1,
+    Gbk,
+    Gb18030,
 }
 
 impl Encoding {
@@ -114,12 +147,25 @@ impl Encoding {
                 })
                 .collect(),
             Self::Latin1 => data.iter().map(|&byte| char::from(byte)).collect(),
+            Self::Gbk | Self::Gb18030 => self
+                .chinese()
+                .decode_without_bom_handling(data)
+                .0
+                .into_owned(),
         }
     }
 
     fn encode(self, text: &str) -> Result<Vec<u8>, &'static str> {
         match self {
             Self::Utf8 => Ok(text.as_bytes().to_vec()),
+            Self::Gbk | Self::Gb18030 => {
+                let (data, _, errors) = self.chinese().encode(text);
+                if errors {
+                    Err("text cannot be represented in selected encoding")
+                } else {
+                    Ok(data.into_owned())
+                }
+            }
             Self::Ascii if text.is_ascii() => Ok(text.as_bytes().to_vec()),
             Self::Ascii => Err("text cannot be represented in ASCII"),
             Self::Latin1 => text
@@ -128,6 +174,14 @@ impl Encoding {
                     u8::try_from(character).map_err(|_| "text cannot be represented in Latin-1")
                 })
                 .collect(),
+        }
+    }
+
+    fn chinese(self) -> &'static encoding_rs::Encoding {
+        if matches!(self, Self::Gbk) {
+            encoding_rs::GBK
+        } else {
+            encoding_rs::GB18030
         }
     }
 }
@@ -182,6 +236,9 @@ struct Read {
     max_bytes: Option<usize>,
     #[serde(default)]
     mode: Mode,
+    #[serde(default)]
+    clean: bool,
+    command_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -192,6 +249,17 @@ struct SendArgs {
     #[serde(default)]
     mode: Mode,
     newline: Option<Newline>,
+    wait_for: Option<String>,
+    trigger_command: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum ExecutionMode {
+    #[default]
+    Raw,
+    Posix,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -204,6 +272,10 @@ struct Execute {
     idle_ms: Option<u64>,
     max_bytes: Option<usize>,
     newline: Option<Newline>,
+    #[serde(default)]
+    execution_mode: ExecutionMode,
+    #[serde(default)]
+    clean: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -214,6 +286,36 @@ struct SessionId {
 
 #[tool_router]
 impl SerialTools {
+    #[tool(
+        description = "Probe file transfer capabilities on an explicitly attached, confirmed POSIX shell."
+    )]
+    async fn file_probe(&self, Parameters(args): Parameters<SessionId>) -> CallToolResult {
+        let Some(session) = self.hub.session(&args.session_id) else {
+            return invalid_session();
+        };
+        transfer::probe(&session, &self.hub.dav).await
+    }
+
+    #[tool(
+        description = "Transfer and verify a file between the MCP server host and an attached POSIX board. Never executes the resulting file. Requires explicit host and board paths."
+    )]
+    async fn file_transfer(&self, Parameters(args): Parameters<TransferArgs>) -> CallToolResult {
+        let Some(session) = self.hub.session(&args.session_id) else {
+            return invalid_session();
+        };
+        transfer::run(&session, &self.hub.dav, args).await
+    }
+
+    #[tool(
+        description = "Clean up only journaled WebDAV objects. After an uncertain board upload, confirm it has stopped before calling."
+    )]
+    async fn file_cleanup(&self) -> CallToolResult {
+        match self.hub.dav.cleanup(true).await {
+            Ok(value) => CallToolResult::structured(value),
+            Err(e) => failure("cleanup_error", e),
+        }
+    }
+
     #[tool(
         description = "List local serial ports and bridge states. Ask the user which port to attach."
     )]
@@ -269,10 +371,7 @@ impl SerialTools {
             })
             .cloned();
         let Some(bridge) = bridge else {
-            return failure(
-                "disconnected",
-                "start this serial bridge in the desktop app first",
-            );
+            return failure("disconnected", "start this serial bridge first");
         };
         let mut sessions = self.hub.sessions.lock().unwrap();
         if self.hub.cancel.is_cancelled() || bridge.cancellation().is_cancelled() {
@@ -299,6 +398,7 @@ impl SerialTools {
                 access: SerialAccess::new(&self.hub.cancel),
                 encoding: args.encoding,
                 newline: args.newline,
+                command: Mutex::default(),
             }),
         );
         CallToolResult::structured(json!({ "session_id": id, "port": port, "cursor": cursor }))
@@ -318,6 +418,20 @@ impl SerialTools {
         ) {
             Ok(wait) => wait,
             Err(error) => return failure("invalid_argument", error),
+        };
+        let command = if let Some(id) = args.command_id {
+            let tracked = session.command.lock().unwrap().clone();
+            match tracked.filter(|c| c.id == id && args.tail_lines.is_none()) {
+                Some(command) => Some(command),
+                None => {
+                    return failure(
+                        "invalid_argument",
+                        "unknown command_id or incompatible tail_lines",
+                    );
+                }
+            }
+        } else {
+            None
         };
         if let Some(lines) = args.tail_lines {
             if !(1..=10_000).contains(&lines) || args.cursor.is_some() || wait.pattern.is_some() {
@@ -348,6 +462,7 @@ impl SerialTools {
                 args.mode,
                 "available",
                 None,
+                args.clean,
             )
             .0;
         }
@@ -366,9 +481,15 @@ impl SerialTools {
             return failure("invalid_argument", "cursor is beyond the RX stream");
         }
         let (output, reason) = wait
-            .collect(&session, offset, session.bridge.rx_updates(), None)
+            .collect(
+                &session,
+                offset,
+                session.bridge.rx_updates(),
+                None,
+                command.as_ref(),
+            )
             .await;
-        let (result, next) = output_result(
+        let (mut result, next) = output_result(
             &session,
             output,
             offset,
@@ -376,7 +497,11 @@ impl SerialTools {
             args.mode,
             reason,
             None,
+            args.clean,
         );
+        if let Some(command) = command {
+            record_result(&mut result, &session, &command, reason);
+        }
         if let Some(cursor) = &mut cursor {
             **cursor = next;
         }
@@ -395,19 +520,51 @@ impl SerialTools {
             Ok(data) => data,
             Err(error) => return failure("invalid_argument", error),
         };
+        if args.trigger_command.is_some() && args.wait_for.is_none() {
+            return failure("invalid_argument", "trigger_command requires wait_for");
+        }
+        let wait = match Wait::new(
+            args.wait_for.as_deref(),
+            args.timeout_ms.unwrap_or(10_000),
+            None,
+        ) {
+            Ok(wait) => wait,
+            Err(e) => return failure("invalid_argument", e),
+        };
         let Some(operation) = session.bridge.try_operation() else {
             return busy();
         };
+        let mut trigger_size = 0;
+        if wait.pattern.is_some() {
+            let updates = session.bridge.rx_updates();
+            let start = session.bridge.status().rx_bytes;
+            if let Some(trigger) = args.trigger_command {
+                let data = match encode(&session, &trigger, Mode::Text, session.newline) {
+                    Ok(data) => data,
+                    Err(e) => return failure("invalid_argument", e),
+                };
+                trigger_size = match operation.write(data, &session.access).await {
+                    Ok(n) => n,
+                    Err(e) => return write_failure(e),
+                };
+            }
+            let (_, reason) = wait.collect(&session, start, updates, None, None).await;
+            if reason != "matched" {
+                return CallToolResult::structured(
+                    json!({"completion_reason":reason,"bytes_written":0,"trigger_bytes_written":trigger_size}),
+                );
+            }
+        }
         match operation.write(data, &session.access).await {
             Ok(size) => CallToolResult::structured(
-                json!({ "completion_reason": "sent", "bytes_written": size }),
+                json!({ "completion_reason": "sent", "bytes_written": size, "trigger_bytes_written":trigger_size }),
             ),
             Err(error) => write_failure(error),
         }
     }
 
     #[tool(
-        description = "Send one raw command and collect subsequent serial output until regex, idle, or timeout. Never retries and does not infer shell exit status."
+        description = "Send once, then collect output. Raw mode waits for regex or idle; posix mode tracks an exit code in a confirmed POSIX shell. Never retries."
     )]
     async fn serial_execute(&self, Parameters(args): Parameters<Execute>) -> CallToolResult {
         let Some(session) = self.hub.session(&args.session_id) else {
@@ -425,9 +582,23 @@ impl SerialTools {
         if !(1..=120_000).contains(&idle_ms) {
             return failure("invalid_argument", "idle_ms must be between 1 and 120000");
         }
+        let id = Uuid::new_v4().simple().to_string();
+        let posix = matches!(args.execution_mode, ExecutionMode::Posix);
+        let line = if posix {
+            if args.command.contains(['\r', '\n', '\0']) || args.command.is_empty() {
+                return failure("invalid_argument", "posix requires one nonempty shell line");
+            }
+            format!(
+                "sh -c '{}'; printf '\\n__MCP_%s:%d\\n' {} \"$?\"",
+                args.command.replace('\'', "'\\''"),
+                id
+            )
+        } else {
+            args.command
+        };
         let data = match encode(
             &session,
-            &args.command,
+            &line,
             Mode::Text,
             args.newline.unwrap_or(session.newline),
         ) {
@@ -439,6 +610,10 @@ impl SerialTools {
         };
         let updates = session.bridge.rx_updates();
         let start = session.bridge.status().rx_bytes;
+        let command = posix.then(|| CommandRecord::new(id, start));
+        if let Some(command) = &command {
+            *session.command.lock().unwrap() = Some(command.clone());
+        }
         let size = match operation.write(data, &session.access).await {
             Ok(size) => size,
             Err(error) => return write_failure(error),
@@ -449,9 +624,10 @@ impl SerialTools {
                 start,
                 updates,
                 Some(Duration::from_millis(idle_ms)),
+                command.as_ref(),
             )
             .await;
-        output_result(
+        let (mut result, _) = output_result(
             &session,
             output,
             start,
@@ -459,8 +635,12 @@ impl SerialTools {
             Mode::Text,
             reason,
             Some(size),
-        )
-        .0
+            args.clean,
+        );
+        if let Some(command) = command {
+            record_result(&mut result, &session, &command, reason);
+        }
+        result
     }
 
     #[tool(
@@ -515,6 +695,7 @@ impl Wait {
         offset: u64,
         mut updates: watch::Receiver<()>,
         idle: Option<Duration>,
+        command: Option<&CommandRecord>,
     ) -> (Output, &'static str) {
         let deadline = Instant::now() + self.timeout;
         let mut idle_at = None;
@@ -529,7 +710,44 @@ impl Wait {
                 return (output, "disconnected");
             }
             let now = Instant::now();
-            if let Some(pattern) = &self.pattern {
+            if let Some(command) = command {
+                let history = session.bridge.output_since(command.start);
+                if command.completion.get().is_none() {
+                    // The marker is ASCII in every session encoding. Preserve its absolute
+                    // byte cursor so a later read still knows the exit code after RX wraps.
+                    let prefix = format!("\n__MCP_{}:", command.id);
+                    if let Some(i) = history
+                        .bytes
+                        .windows(prefix.len())
+                        .position(|w| w == prefix.as_bytes())
+                    {
+                        let tail = &history.bytes[i + prefix.len()..];
+                        if let Some(n) = tail.iter().position(|b| *b == b'\n')
+                            && let Ok(digits) = std::str::from_utf8(&tail[..n])
+                            && let Ok(code) = digits.trim_end_matches('\r').parse::<u8>()
+                        {
+                            let _ = command
+                                .completion
+                                .set((code, history.start + (i + prefix.len() + n + 1) as u64));
+                        }
+                    }
+                }
+                if let Some(&(_, end)) = command.completion.get() {
+                    let after = end.saturating_sub(history.start) as usize;
+                    match &self.pattern {
+                        None => return (output, "shell_exit"),
+                        Some(p)
+                            if history
+                                .bytes
+                                .get(after..)
+                                .is_some_and(|b| p.is_match(&session.encoding.decode(b))) =>
+                        {
+                            return (output, "matched");
+                        }
+                        _ => (),
+                    }
+                }
+            } else if let Some(pattern) = &self.pattern {
                 if !output.bytes.is_empty()
                     && pattern.is_match(&session.encoding.decode(&output.bytes))
                 {
@@ -596,6 +814,7 @@ fn encode(
     Ok(data)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn output_result(
     session: &Session,
     output: Output,
@@ -604,10 +823,11 @@ fn output_result(
     mode: Mode,
     reason: &str,
     written: Option<usize>,
+    clean: bool,
 ) -> (CallToolResult, u64) {
     let mut page = &output.bytes[..output.bytes.len().min(limit)];
     if matches!((mode, session.encoding), (Mode::Text, Encoding::Utf8))
-        && matches!(reason, "available" | "matched" | "idle" | "timeout")
+        && !matches!(reason, "cancelled" | "disconnected")
     {
         // Skip known invalid subsequences, but retain an unfinished final character for the next page.
         let mut remaining = page;
@@ -619,6 +839,12 @@ fn output_result(
             };
             remaining = &remaining[valid + invalid..];
         }
+    }
+    if matches!(mode, Mode::Text)
+        && matches!(session.encoding, Encoding::Gbk | Encoding::Gb18030)
+        && !matches!(reason, "cancelled" | "disconnected")
+    {
+        page = &page[..complete_gb_prefix(page)];
     }
     let text = match mode {
         Mode::Text => session.encoding.decode(page),
@@ -638,7 +864,104 @@ fn output_result(
         response["bytes_written"] = json!(size);
         response["exit_code"] = Value::Null;
     }
+    if clean {
+        let history = session.bridge.output_since(0);
+        let before = output.start.saturating_sub(history.start) as usize;
+        let prefix = session
+            .encoding
+            .decode(&history.bytes[..before.min(history.bytes.len())]);
+        response["clean_output"] = json!(clean_page(&prefix, &session.encoding.decode(page)));
+    }
     (CallToolResult::structured(response), next)
+}
+
+// GBK and GB18030 decoders use the same lead/trail state machine. A four-byte
+// scalar can span two history pages; never advance the cursor into that scalar.
+fn complete_gb_prefix(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !(0x81..=0xfe).contains(&bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let Some(&b) = bytes.get(i + 1) else { break };
+        if b.is_ascii_digit() {
+            let Some(c) = bytes.get(i + 2) else { break };
+            if (0x81..=0xfe).contains(c) {
+                let Some(d) = bytes.get(i + 3) else { break };
+                if d.is_ascii_digit() {
+                    i += 4;
+                    continue;
+                }
+            }
+        } else if (0x40..=0xfe).contains(&b) && b != 0x7f {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn record_result(
+    result: &mut CallToolResult,
+    session: &Session,
+    command: &CommandRecord,
+    reason: &str,
+) {
+    let history = session.bridge.output_since(command.start);
+    let code = command.completion.get().map(|(code, _)| *code).or_else(|| {
+        command
+            .marker(&session.encoding.decode(&history.bytes))
+            .map(|(code, _)| code)
+    });
+    let mut value = result.structured_content.take().unwrap_or_default();
+    value["command_id"] = json!(command.id);
+    value["exit_code"] = json!(code);
+    value["command_completed"] = json!(code.is_some());
+    value["prompt_matched"] = json!(reason == "matched");
+    *result = CallToolResult::structured(value);
+}
+
+fn clean_page(prefix: &str, text: &str) -> String {
+    enum State {
+        Text,
+        Escape,
+        Csi,
+        Osc,
+        OscEscape,
+    }
+    let mut state = State::Text;
+    let mut cr = false;
+    let mut out = String::new();
+    for (emit, part) in [(false, prefix), (true, text)] {
+        for ch in part.chars() {
+            state = match state {
+                State::Text if ch == '\x1b' => State::Escape,
+                State::Text => {
+                    if emit {
+                        if ch == '\r' && !cr {
+                            out.push('\n');
+                        } else if !(ch == '\n' && cr)
+                            && (ch == '\n' || ch == '\t' || !ch.is_control())
+                        {
+                            out.push(ch);
+                        }
+                    }
+                    cr = ch == '\r';
+                    State::Text
+                }
+                State::Escape if ch == '[' => State::Csi,
+                State::Escape if ch == ']' => State::Osc,
+                State::Csi if !('@'..='~').contains(&ch) => State::Csi,
+                State::Osc | State::OscEscape if ch == '\x1b' => State::OscEscape,
+                State::OscEscape if ch == '\\' => State::Text,
+                State::Osc | State::OscEscape if ch != '\x07' => State::Osc,
+                _ => State::Text,
+            };
+        }
+    }
+    out
 }
 
 fn failure(reason: &str, error: impl std::fmt::Display) -> CallToolResult {

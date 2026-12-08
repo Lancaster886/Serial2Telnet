@@ -1,5 +1,5 @@
 [workspace]
-members = ["bridge-core", "desktop", "headless"]
+members = ["bridge-core", "serial-mcp", "desktop", "headless"]
 resolver = "3"
 
 [workspace.package]
@@ -10,4 +10,5 @@ license = "MIT"
 
 [workspace.dependencies]
 bridge-core = { path = "bridge-core" }
+serial-mcp = { path = "serial-mcp" }
 tokio = "1.52"

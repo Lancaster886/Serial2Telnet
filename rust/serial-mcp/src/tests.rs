@@ -141,7 +141,7 @@ async fn authenticated_mcp_discovery_and_shutdown() {
             .await;
         assert_eq!(status, StatusCode::OK);
         let tools = discovery["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 9);
         assert!(tools.iter().any(|tool| tool["name"] == "serial_execute"));
         assert_eq!(
             client

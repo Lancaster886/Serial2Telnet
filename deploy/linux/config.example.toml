@@ -1,5 +1,18 @@
 [service]
 reconnect_seconds = 5
+# state_directory = "/var/lib/serial-telnet-bridge"
+
+# Uncomment to enable MCP; keep the token in the service environment.
+# [mcp]
+# host = "127.0.0.1"
+# port = 8765
+# token_env = "STB_MCP_TOKEN"
+# allowed_hosts = ["localhost", "127.0.0.1"]
+
+# [[webdav]]
+# url = "https://dav.example.com/staging"
+# username = "your-user"
+# password_env = "STB_DAV_PASSWORD"
 
 # Repeat [[bridges]] with a different device and port for each bridge.
 [[bridges]]
