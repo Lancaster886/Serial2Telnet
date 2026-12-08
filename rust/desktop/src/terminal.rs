@@ -99,6 +99,10 @@ impl Terminal {
         self.lines.get(index).unwrap_or(&self.tail)
     }
 
+    pub(crate) fn cursor_column(&self) -> usize {
+        self.tail[..self.column].chars().count()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.lines.clear();
         self.tail.clear();

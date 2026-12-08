@@ -15,7 +15,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p serial-telnet-desktop
 cargo build --release --locked --manifest-path rust/Cargo.toml -p serial-telnet-desktop
 ```
 
-Windows 产物为 `rust/target/release/serial-telnet-desktop.exe`，可双击打开。点击「串口」框选择设备，也可以在下拉菜单中手动输入串口名（如 `COM4` 或 `/dev/ttyUSB0`）。「波特率」框提供常用选项和自定义值。点击「启动桥接」后，以 Telnet 客户端连接窗口显示的地址。默认 Telnet 地址为 `127.0.0.1:7000`。
+Windows 产物为 `rust/target/release/serial-telnet-desktop.exe`，可双击打开。点击「串口」框选择设备，也可以在下拉菜单中刷新列表或手动输入串口名（如 `COM4` 或 `/dev/ttyUSB0`）。「波特率」框提供常用选项和自定义值。点击「连接」后，底栏显示实际监听地址，可点击「复制」获取 Telnet 命令。默认 Telnet 地址为 `127.0.0.1:7000`。
 
 主界面可以直接编辑 Telnet 监听 IPv4 和端口。运行中修改不会踢掉已有客户端；停止并重新启动该标签的桥接后，新设置生效。端口填 `0` 可自动分配，连接命令会显示实际端口。
 
@@ -27,7 +27,7 @@ cargo test --locked --manifest-path rust/Cargo.toml --workspace
 
 ## 桌面版 MCP 服务
 
-点击主窗口右上角的「MCP 服务」。默认配置为 `http://127.0.0.1:8765/mcp`，首次使用时点击「保存并启动」。客户端选择 **Streamable HTTP** 连接方式。
+点击主窗口右上角的「MCP 设置」。默认配置为 `http://127.0.0.1:8765/mcp`，首次使用时点击「保存并启动」。客户端选择 **Streamable HTTP** 连接方式。
 
 - 「保存配置」仅保存设置；「保存并重启」应用新设置。启用「随桌面程序自动启动」后，下次打开程序会自动启动 MCP 服务。
 - 可设置监听 IPv4 地址、端口和 Bearer Token。监听非回环地址时必须启用 Token；客户端通过 `Authorization: Bearer <token>` 发送。Token 保存在当前用户的桌面配置中。
