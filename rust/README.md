@@ -36,6 +36,8 @@ cargo test --locked --manifest-path rust/Cargo.toml --workspace
 
 MCP 文本会话支持 UTF-8、ASCII、Latin-1、GBK 和 GB18030，也可按原始十六进制收发。`serial_execute` 默认 raw 模式；确认是 POSIX shell 后指定 `execution_mode="posix"`，再根据 `command_completed` 和 `exit_code` 判断结果。超时后 `serial_read(command_id=…)` 继续跟踪，不会重发。`serial_read` 和 `serial_execute` 的 `clean=true` 额外返回清除 ANSI 控制序列的 `clean_output`。`serial_send` 可指定 `wait_for` 和可选 `trigger_command`：匹配新输出才发送回复，超时不发回复。
 
+每路桥接保留最近 1 MiB 的原始接收数据。`serial_attach` 返回串口参数、Telnet 地址、游标和最后接收时间；`serial_read` 与 `serial_execute` 返回 `matched`、`timed_out`、`dropped_bytes` 和 `next_cursor`。显式指定 `cursor` 可重读并更新本会话游标；`tail_lines` 只查看，不推进游标。十六进制输出以空格分隔。短写返回 `partial_write` 和已写入字节数；驱动结果不确定时，`bytes_written` 为 `null`。桌面命令行支持 `--mcp-port PORT` 临时覆盖端口，`--no-mcp` 跳过本次自动启动。
+
 **文件传输**：在「MCP 设置 → 文件传输 · WebDAV」保存主、备服务后重启 MCP。已 attach 且确认是 POSIX shell 时，`file_probe(session_id)` 探测板端工具；`file_transfer(session_id, direction, local_path, remote_path)` 以 `to_board` 或 `from_board` 传输，默认不覆盖目标。`local_path` 指运行桥接程序的机器，`remote_path` 为板端绝对路径。先使用已配置的 WebDAV 服务；若板端无法访问，或未配置服务，使用 XMODEM 或 Base64 分块。校验大小和 SHA-256（或 MD5）后发布到目标路径。WebDAV Basic 凭据可能出现在板端串口回显中。`file_cleanup()` 只重试本程序登记的临时对象；设备端上传结果未确定时，先确认上传已停止。
 
 ## 运行 Linux 无界面版

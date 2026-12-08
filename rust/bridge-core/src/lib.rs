@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 pub use line_settings::{FlowControl, Parity, StopBits};
 pub use serialport::{DataBits, SerialPortInfo, available_ports};
 
-const OUTPUT_HISTORY_BYTES: usize = 256 * 1024;
+const OUTPUT_HISTORY_BYTES: usize = 1024 * 1024;
 const QUEUE_CHUNKS: usize = 128;
 const CHUNK_SIZE: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -71,6 +71,8 @@ pub struct BridgeStatus {
     pub clients: usize,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    pub oldest_cursor: u64,
+    pub last_rx_at: Option<f64>,
 }
 
 /// A slice of the retained serial output, with byte offsets relative to this run.
@@ -79,6 +81,7 @@ pub struct Output {
     pub start: u64,
     pub end: u64,
     pub bytes: Vec<u8>,
+    pub last_rx_at: Option<f64>,
 }
 
 struct Shared {
@@ -123,6 +126,10 @@ impl SerialAccess {
 
     pub async fn close(&self) {
         self.cancel.cancel();
+        self.wait_for_write().await;
+    }
+
+    pub async fn wait_for_write(&self) {
         let _writing = self.writing.lock().await;
     }
 }
@@ -163,6 +170,8 @@ impl Bridge {
                 clients: 0,
                 rx_bytes: 0,
                 tx_bytes: 0,
+                oldest_cursor: 0,
+                last_rx_at: None,
             },
             output: VecDeque::new(),
         }));
@@ -262,6 +271,7 @@ impl BridgeConnection {
         Output {
             start,
             end,
+            last_rx_at: shared.status.last_rx_at,
             bytes: shared
                 .output
                 .range((start - oldest) as usize..)
@@ -319,7 +329,7 @@ impl SerialOperation<'_> {
             })?;
         result.await.map_err(|_| {
             io::Error::new(
-                io::ErrorKind::NotConnected,
+                io::ErrorKind::BrokenPipe,
                 "bridge disconnected during write",
             )
         })?
@@ -419,6 +429,11 @@ async fn serial_read(
             shared.output.drain(..excess);
             shared.output.extend(data);
             shared.status.rx_bytes += size as u64;
+            shared.status.oldest_cursor = shared.status.rx_bytes - shared.output.len() as u64;
+            shared.status.last_rx_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|t| t.as_secs_f64());
         }
         connection.rx_updates.send_replace(());
         if to_clients.receiver_count() != 0 {
@@ -448,12 +463,15 @@ async fn serial_write(
             let mut remaining = bytes.as_slice();
             while !remaining.is_empty() {
                 let size = serial.write(remaining).await?;
-                if size == 0 {
+                if size == 0 && acknowledged.is_none() {
                     return Err(io::Error::from(io::ErrorKind::WriteZero));
                 }
                 shared.lock().unwrap().status.tx_bytes += size as u64;
                 written += size;
                 remaining = &remaining[size..];
+                if acknowledged.is_some() {
+                    break;
+                }
             }
             Ok(())
         })
@@ -466,14 +484,72 @@ async fn serial_write(
         });
         if let Some((reply, _writing, _operation)) = acknowledged {
             let _ = reply.send(match &result {
+                Ok(()) if written != bytes.len() => Err(io::Error::other(PartialWrite(written))),
                 Ok(()) => Ok(written),
-                Err(error) => Err(io::Error::new(
-                    error.kind(),
-                    format!("{error}; {written} bytes confirmed before failure"),
-                )),
+                Err(error) => Err(io::Error::other(format!("serial driver: {error}"))),
             });
         }
         result?;
     }
     Ok(())
+}
+
+/// A completed driver write that accepted only this many bytes. Never resubmit it.
+#[derive(Debug)]
+pub struct PartialWrite(pub usize);
+impl std::fmt::Display for PartialWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "short serial write: {} bytes", self.0)
+    }
+}
+impl std::error::Error for PartialWrite {}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn acknowledged_short_write_reports_prefix_without_resending() {
+        let (device, mut observer) = tokio::io::duplex(2);
+        let (sender, input) = mpsc::channel(1);
+        let (reply, response) = oneshot::channel();
+        let shared = Mutex::new(Shared {
+            status: BridgeStatus {
+                state: BridgeState::Starting,
+                clients: 0,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                oldest_cursor: 0,
+                last_rx_at: None,
+            },
+            output: VecDeque::new(),
+        });
+        sender
+            .send(SerialWrite {
+                bytes: b"abcd".to_vec(),
+                receipt: Some(WriteReceipt {
+                    cancel: CancellationToken::new(),
+                    writing: Default::default(),
+                    reply,
+                    _operation: Arc::new(Arc::new(AsyncMutex::new(())).lock_owned().await),
+                }),
+            })
+            .await
+            .ok()
+            .unwrap();
+        drop(sender);
+        serial_write(device, input, &shared).await.unwrap();
+        let err = response.await.unwrap().unwrap_err();
+        assert_eq!(
+            err.get_ref()
+                .unwrap()
+                .downcast_ref::<PartialWrite>()
+                .unwrap()
+                .0,
+            2
+        );
+        let mut data = Vec::new();
+        observer.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"ab");
+    }
 }

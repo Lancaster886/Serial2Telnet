@@ -257,10 +257,24 @@ async fn mcp_and_telnet_share_a_pty_and_mcp_shutdown_preserves_the_bridge() {
         let result = client
             .call(
                 "serial_read",
-                json!({ "session_id": session, "mode": "hex" }),
+                json!({ "session_id": session, "cursor":result["start_cursor"], "mode": "hex" }),
             )
             .await;
-        assert_eq!(result["output"], "72656164790d0a");
+        assert_eq!(result["output"], "72 65 61 64 79 0d 0a");
+        let request_id=client.next_id.fetch_add(1,Ordering::Relaxed);
+        let waiting=client.post(json!({"jsonrpc":"2.0","method":"tools/call","id":request_id,"params":{"name":"serial_send","arguments":{"session_id":session,"trigger_command":"arm","wait_for":"go!","data":"unexpected"}}}),Some(TOKEN));
+        let cancel_request=async {
+            let board=tokio::task::spawn_blocking(move ||{
+                let mut trigger=[0;4]; master.read_exact(&mut trigger).unwrap();assert_eq!(&trigger,b"arm\r");master
+            }).await.unwrap();
+            let (status,_,_)=client.post(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":request_id}}),Some(TOKEN)).await;
+            assert_eq!(status,StatusCode::ACCEPTED);
+            board
+        };
+        // The transport may close the cancelled SSE stream without a result.
+        // The next physical write must be "wait\r", never the conditional reply.
+        let (_,mut master)=tokio::join!(waiting,cancel_request);
+        master.write_all(b"go!").unwrap();
         let pending = client.call(
             "serial_execute",
             json!({

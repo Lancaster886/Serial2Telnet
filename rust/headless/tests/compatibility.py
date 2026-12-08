@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import shutil
 import socket
 import subprocess
@@ -138,6 +139,8 @@ telnet_port = {telnet}
                     os.write(master, 'ab中😀'.encode('gb18030'))
                 elif line == b'answer':
                     os.write(master, b'accepted')
+                elif line == b'history':
+                    os.write(master, b'A' * (1024 * 1024) + b'\rend')
                 else:
                     subprocess.run(['/bin/sh', '-c', line.decode()], stdin=master, stdout=master,
                                    stderr=master, env=dict(os.environ, PATH=str(tools)))
@@ -191,19 +194,40 @@ telnet_port = {telnet}
                 break
             time.sleep(.02)
         session = {'session_id':a['session_id']}
+        snapshot = next(b for b in call('serial_list')['bridges'] if b['port'] == device)
+        for result in [a, snapshot]:
+            assert result['serial'] == dict(port=device, baudrate=115200, bytesize=8,
+                                            stopbits=1, parity='N', flow_control='none'), result
+            assert result['state']=='running' and result['telnet_endpoint']==f'127.0.0.1:{telnet}'
+            assert result['oldest_cursor']==result['next_cursor']==0 and result['last_rx_at'] is None
+        assert a['encoding']=='gb18030' and a['newline']=='cr'
         if variant == 'base64':
             x = call('serial_execute', **session, command='sleep 0.2; printf "\\033[31mred\\033[0m"; exit 7', execution_mode='posix',timeout_ms=10)
             assert x['completion_reason']=='timeout' and x['exit_code'] is None, x
             y = call('serial_read', **session,command_id=x['command_id'],timeout_ms=1500,clean=True)
             assert y['exit_code']==7 and 'red' in y['clean_output'] and '\x1b' not in y['clean_output'], y
+            assert x['timed_out'] and x['command_start_cursor']==0 and not x['command_completed']
+            assert y['command_completed'] and not y['timed_out'] and y['last_rx_at']>0
             s = call('serial_send', **session,trigger_command='prompt',wait_for='continue\\?',data='answer',newline='cr')
             assert s['trigger_bytes_written']==7 and s['bytes_written']==7, s
+            assert s['observation']['matched']=='continue?' and s['observation']['mode']=='text'
             assert call('serial_send', **session,wait_for='never',data='unexpected',timeout_ms=5)['bytes_written']==0
             start=call('serial_read', **session,wait_for='accepted',timeout_ms=500)['next_cursor']
             call('serial_send', **session,data='encoding',newline='cr')
-            y=call('serial_read',**session,cursor=start,wait_for='😀',max_bytes=5,timeout_ms=500)
+            y=call('serial_read',**session,cursor=start,wait_for='(?<=中)😀',max_bytes=5,timeout_ms=500)
             z=call('serial_read',**session,cursor=y['next_cursor'],max_bytes=4)
             assert y['output']+z['output']=='ab中😀',(y,z)
+            assert y['matched']=='😀' and y['truncated'] and y['pending']
+            assert call('serial_read', **session)['output']==''
+            data=call('serial_read', **session,cursor=start,mode='hex',max_bytes=4,clean=True)
+            assert data['output']=='61 62 d6 d0' and 'clean_output' not in data
+            assert call('serial_read',**session)['output']=='😀'
+            end=z['next_cursor']
+            call('serial_send', **session,data='history',newline='cr')
+            data=call('serial_read',**session,cursor=end,wait_for=r'\rend',timeout_ms=5000,max_bytes=4)
+            assert data['matched']=='\rend' and data['dropped_bytes']==4 and data['output']=='AAAA',data
+            assert call('serial_read',**session,tail_lines=1)['output']=='end'
+            assert call('serial_read',**session,max_bytes=4)['start_cursor']==data['next_cursor']
 
         assert call('file_probe',**session)['base64']
         payload=bytes(range(256))*13+b'odd'
@@ -213,6 +237,13 @@ telnet_port = {telnet}
             result=call('file_transfer', **session,direction=direction,local_path=str(local),remote_path=str(dst))
             assert result.get('verified') and result['transport']==variant, result
             assert result['bytes']==len(payload) and result['device_temp_cleaned'], result
+            assert re.fullmatch('[0-9a-f]{32}',result['transfer_id']) and result['direction']==direction
+            assert result['local_path']==str(local) and result['remote_path']==str(dst)
+            if variant=='webdav':
+                assert result['endpoint'].endswith('/backup')
+                assert [(a['server'],a['status']) for a in result['attempts']]==[(1,'unavailable'),(2,'ready')]
+            else:
+                assert result['fallback_reason']=='board_cannot_access_webdav'
         assert out.read_bytes()==dst.read_bytes()==payload
         bad=call('file_transfer', **session,direction='to_board',local_path=str(src),remote_path=str(dst))
         assert not bad['success'] and dst.read_bytes()==payload
@@ -224,7 +255,7 @@ telnet_port = {telnet}
                 assert result['verified'] and result['cleanup_pending'] and Dav.files,result
             finally:
                 Dav.reject_delete=False
-            assert call('serial_detach',**session)['detached']
+            assert call('serial_detach',**session)==dict(**session,detached=True,bridge_stopped=False)
             proc.terminate(); assert proc.wait(timeout=5)==0
             proc=subprocess.Popen([exe,'--config',config],env=env)
             headers.pop('Mcp-Session-Id',None)

@@ -6,8 +6,9 @@ use std::{
     time::Duration,
 };
 
-use bridge_core::{BridgeConnection, BridgeState, Output, SerialAccess};
-use regex::Regex;
+use bridge_core::{
+    BridgeConnection, BridgeState, DataBits, FlowControl, Output, Parity, SerialAccess, StopBits,
+};
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -15,7 +16,7 @@ use rmcp::{
     schemars::{self, JsonSchema},
     tool, tool_router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, watch},
@@ -113,13 +114,38 @@ impl SerialTools {
 
 #[rmcp::tool_handler(router = self.tool_router)]
 impl ServerHandler for SerialTools {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let cancel = context.ct.clone();
+        let session = request
+            .arguments
+            .as_ref()
+            .and_then(|a| a.get("session_id"))
+            .and_then(Value::as_str)
+            .and_then(|id| self.hub.session(id));
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        // Dropping the handler cancels any queued serial receipt. A driver write
+        // that has already begun must settle before we acknowledge cancellation.
+        tokio::select! {biased;
+            ()=cancel.cancelled()=>(),
+            result=self.tool_router.call(call)=>return result,
+        }
+        if let Some(s) = session {
+            s.access.wait_for_write().await;
+        }
+        Ok(CallToolResult::structured(json!({"completion_reason":"cancelled"})).into())
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions("Ask the user which serial port to operate. Attach only to its running bridge. Read between writes, never retry an uncertain write, and detach before handing control back to the user. Detach does not stop programs on the device.")
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum Encoding {
     #[default]
@@ -186,7 +212,7 @@ impl Encoding {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum Newline {
     None,
@@ -207,7 +233,7 @@ impl Newline {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     #[default]
@@ -332,20 +358,7 @@ impl SerialTools {
             .read()
             .unwrap()
             .iter()
-            .map(|bridge| {
-                let config = bridge.config();
-                let status = bridge.status();
-                let (state, address, error) = match &status.state {
-                    BridgeState::Starting => ("starting", config.listen, None),
-                    BridgeState::Running(address) => ("running", *address, None),
-                    BridgeState::Stopping => ("stopping", config.listen, None),
-                    BridgeState::Stopped => ("stopped", config.listen, None),
-                    BridgeState::Failed(error) => ("failed", config.listen, Some(error)),
-                };
-                json!({ "port": config.device, "baudrate": config.baud_rate, "state": state,
-                "telnet_host": address.ip(), "telnet_port": address.port(), "error": error,
-                "rx_bytes": status.rx_bytes, "tx_bytes": status.tx_bytes })
-            })
+            .map(|bridge| bridge_snapshot(bridge, &bridge.status()))
             .collect();
         CallToolResult::structured(json!({ "ports": ports, "bridges": bridges }))
     }
@@ -362,7 +375,13 @@ impl SerialTools {
             .iter()
             .find(|bridge| {
                 let device = &bridge.config().device;
-                let matches = if cfg!(windows) {
+                let matches = if cfg!(windows)
+                    || device
+                        .get(..3)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("COM"))
+                        && device.len() > 3
+                        && device.as_bytes()[3..].iter().all(u8::is_ascii_digit)
+                {
                     device.eq_ignore_ascii_case(&args.port)
                 } else {
                     device == &args.port
@@ -387,9 +406,14 @@ impl SerialTools {
                 "too many attached serial sessions; detach an unused session",
             );
         }
-        let id = Uuid::new_v4().to_string();
-        let cursor = bridge.status().rx_bytes;
-        let port = bridge.config().device.clone();
+        let id = Uuid::new_v4().simple().to_string();
+        let status = bridge.status();
+        let cursor = status.rx_bytes;
+        let mut snapshot = bridge_snapshot(&bridge, &status);
+        snapshot["session_id"] = json!(id);
+        snapshot["encoding"] = json!(args.encoding);
+        snapshot["newline"] = json!(args.newline);
+        snapshot["cursor"] = json!(cursor);
         sessions.insert(
             id.clone(),
             Arc::new(Session {
@@ -401,7 +425,7 @@ impl SerialTools {
                 command: Mutex::default(),
             }),
         );
-        CallToolResult::structured(json!({ "session_id": id, "port": port, "cursor": cursor }))
+        CallToolResult::structured(snapshot)
     }
 
     #[tool(
@@ -433,54 +457,31 @@ impl SerialTools {
         } else {
             None
         };
-        if let Some(lines) = args.tail_lines {
+        let Ok(mut cursor) = session.cursor.try_lock() else {
+            return busy();
+        };
+        let offset = if let Some(lines) = args.tail_lines {
             if !(1..=10_000).contains(&lines) || args.cursor.is_some() || wait.pattern.is_some() {
                 return failure(
                     "invalid_argument",
                     "tail_lines must be 1–10000 and cannot be combined with cursor or wait_for",
                 );
             }
-            let mut output = session.bridge.output_since(0);
-            let skip = output
-                .bytes
-                .strip_suffix(b"\n")
-                .unwrap_or(&output.bytes)
-                .iter()
-                .enumerate()
+            let output = session.bridge.output_since(0);
+            let bytes = &output.bytes;
+            let skip = (0..bytes.len().saturating_sub(1))
                 .rev()
-                .filter(|&(_, byte)| *byte == b'\n')
+                .filter(|&i| bytes[i] == b'\n' || (bytes[i] == b'\r' && bytes[i + 1] != b'\n'))
                 .nth(lines - 1)
-                .map_or(0, |(position, _)| position + 1);
-            output.bytes.drain(..skip);
-            output.start += skip as u64;
-            let start = output.start;
-            return output_result(
-                &session,
-                output,
-                start,
-                wait.max_bytes,
-                args.mode,
-                "available",
-                None,
-                args.clean,
-            )
-            .0;
-        }
-        let mut cursor = if args.cursor.is_none() {
-            match session.cursor.try_lock() {
-                Ok(cursor) => Some(cursor),
-                Err(_) => return failure("busy", "another incremental read is active"),
-            }
+                .map_or(0, |i| i + 1);
+            output.start + skip as u64
         } else {
-            None
+            args.cursor.unwrap_or(*cursor)
         };
-        let offset = args
-            .cursor
-            .unwrap_or_else(|| **cursor.as_ref().expect("implicit cursor"));
         if offset > session.bridge.status().rx_bytes {
             return failure("invalid_argument", "cursor is beyond the RX stream");
         }
-        let (output, reason) = wait
+        let (output, reason, matched) = wait
             .collect(
                 &session,
                 offset,
@@ -499,13 +500,14 @@ impl SerialTools {
             None,
             args.clean,
         );
+        result["matched"] = json!(matched);
         if let Some(command) = command {
             record_result(&mut result, &session, &command, reason);
         }
-        if let Some(cursor) = &mut cursor {
-            **cursor = next;
+        if args.tail_lines.is_none() {
+            *cursor = next;
         }
-        result
+        CallToolResult::structured(result)
     }
 
     #[tool(
@@ -535,6 +537,10 @@ impl SerialTools {
             return busy();
         };
         let mut trigger_size = 0;
+        let Ok(mut cursor) = session.cursor.try_lock() else {
+            return busy();
+        };
+        let mut observation = Value::Null;
         if wait.pattern.is_some() {
             let updates = session.bridge.rx_updates();
             let start = session.bridge.status().rx_bytes;
@@ -545,22 +551,45 @@ impl SerialTools {
                 };
                 trigger_size = match operation.write(data, &session.access).await {
                     Ok(n) => n,
-                    Err(e) => return write_failure(e),
+                    Err(e) => {
+                        return extend_result(
+                            write_failure(e),
+                            json!({"phase":"trigger","next_cursor":start}),
+                        );
+                    }
                 };
             }
-            let (_, reason) = wait.collect(&session, start, updates, None, None).await;
+            let (output, reason, matched) =
+                wait.collect(&session, start, updates, None, None).await;
+            let (result, next) = output_result(
+                &session,
+                output,
+                start,
+                wait.max_bytes,
+                Mode::Text,
+                reason,
+                None,
+                false,
+            );
+            *cursor = next;
+            observation = result;
+            observation["matched"] = json!(matched);
             if reason != "matched" {
-                return CallToolResult::structured(
-                    json!({"completion_reason":reason,"bytes_written":0,"trigger_bytes_written":trigger_size}),
-                );
+                observation["bytes_written"] = json!(0);
+                observation["trigger_bytes_written"] = json!(trigger_size);
+                return CallToolResult::structured(observation);
             }
         }
-        match operation.write(data, &session.access).await {
+        let result = match operation.write(data, &session.access).await {
             Ok(size) => CallToolResult::structured(
                 json!({ "completion_reason": "sent", "bytes_written": size, "trigger_bytes_written":trigger_size }),
             ),
             Err(error) => write_failure(error),
-        }
+        };
+        extend_result(
+            result,
+            json!({"observation":observation,"trigger_bytes_written":trigger_size}),
+        )
     }
 
     #[tool(
@@ -585,11 +614,16 @@ impl SerialTools {
         let id = Uuid::new_v4().simple().to_string();
         let posix = matches!(args.execution_mode, ExecutionMode::Posix);
         let line = if posix {
-            if args.command.contains(['\r', '\n', '\0']) || args.command.is_empty() {
-                return failure("invalid_argument", "posix requires one nonempty shell line");
+            if args.command.contains(['\r', '\n', '\0'])
+                || matches!(args.newline.unwrap_or(session.newline), Newline::None)
+            {
+                return failure(
+                    "invalid_argument",
+                    "posix requires one shell line and a command newline",
+                );
             }
             format!(
-                "sh -c '{}'; printf '\\n__MCP_%s:%d\\n' {} \"$?\"",
+                "( eval '{}' ); printf '\\n%s%s:%d\\n' '__MCP_' '{}' \"$?\"",
                 args.command.replace('\'', "'\\''"),
                 id
             )
@@ -610,15 +644,23 @@ impl SerialTools {
         };
         let updates = session.bridge.rx_updates();
         let start = session.bridge.status().rx_bytes;
+        let Ok(mut cursor) = session.cursor.try_lock() else {
+            return busy();
+        };
         let command = posix.then(|| CommandRecord::new(id, start));
         if let Some(command) = &command {
             *session.command.lock().unwrap() = Some(command.clone());
         }
         let size = match operation.write(data, &session.access).await {
             Ok(size) => size,
-            Err(error) => return write_failure(error),
+            Err(error) => {
+                return extend_result(
+                    write_failure(error),
+                    json!({"next_cursor":start,"command_id":command.as_ref().map(|c|&c.id)}),
+                );
+            }
         };
-        let (output, reason) = wait
+        let (output, reason, matched) = wait
             .collect(
                 &session,
                 start,
@@ -627,7 +669,7 @@ impl SerialTools {
                 command.as_ref(),
             )
             .await;
-        let (mut result, _) = output_result(
+        let (mut result, next) = output_result(
             &session,
             output,
             start,
@@ -637,10 +679,12 @@ impl SerialTools {
             Some(size),
             args.clean,
         );
+        *cursor = next;
+        result["matched"] = json!(matched);
         if let Some(command) = command {
             record_result(&mut result, &session, &command, reason);
         }
-        result
+        CallToolResult::structured(result)
     }
 
     #[tool(
@@ -651,12 +695,66 @@ impl SerialTools {
             session.access.close().await;
             self.hub.sessions.lock().unwrap().remove(&args.session_id);
         }
-        CallToolResult::structured(json!({ "detached": true }))
+        CallToolResult::structured(
+            json!({ "session_id":args.session_id,"detached": true,"bridge_stopped":false }),
+        )
+    }
+}
+
+fn bridge_snapshot(bridge: &BridgeConnection, status: &bridge_core::BridgeStatus) -> Value {
+    let c = bridge.config();
+    let (state, address, error) = match &status.state {
+        BridgeState::Starting => ("starting", c.listen, None),
+        BridgeState::Running(a) => ("running", *a, None),
+        BridgeState::Stopping => ("stopping", c.listen, None),
+        BridgeState::Stopped => ("stopped", c.listen, None),
+        BridgeState::Failed(e) => ("failed", c.listen, Some(e)),
+    };
+    let bits = match c.data_bits {
+        DataBits::Five => 5,
+        DataBits::Six => 6,
+        DataBits::Seven => 7,
+        DataBits::Eight => 8,
+    };
+    let stop = match c.stop_bits {
+        StopBits::One => 1.0,
+        StopBits::OnePointFive => 1.5,
+        StopBits::Two => 2.0,
+    };
+    let parity = match c.parity {
+        Parity::None => "N",
+        Parity::Odd => "O",
+        Parity::Even => "E",
+        Parity::Mark => "M",
+        Parity::Space => "S",
+    };
+    let flow = match c.flow_control {
+        FlowControl::None => "none",
+        FlowControl::Hardware => "rtscts",
+        FlowControl::Software => "xonxoff",
+        FlowControl::DsrDtr => "dsrdtr",
+    };
+    json!({"port":c.device,"baudrate":c.baud_rate,"state":state,"telnet_host":address.ip(),"telnet_port":address.port(),"error":error,
+        "rx_bytes":status.rx_bytes,"tx_bytes":status.tx_bytes,"telnet_endpoint":address.to_string(),"oldest_cursor":status.oldest_cursor,"next_cursor":status.rx_bytes,"last_rx_at":status.last_rx_at,
+        "serial":{"port":c.device,"baudrate":c.baud_rate,"bytesize":bits,"stopbits":stop,"parity":parity,"flow_control":flow}})
+}
+
+fn extend_result(result: CallToolResult, fields: Value) -> CallToolResult {
+    let failed = result.is_error == Some(true);
+    let mut value = result.structured_content.unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    if failed {
+        CallToolResult::structured_error(value)
+    } else {
+        CallToolResult::structured(value)
     }
 }
 
 struct Wait {
-    pattern: Option<Regex>,
+    pattern: Option<fancy_regex::Regex>,
     timeout: Duration,
     max_bytes: usize,
 }
@@ -673,11 +771,11 @@ impl Wait {
         }
         let pattern = pattern
             .map(|source| {
-                if source.len() > 4096 {
-                    return Err("regex is too long".into());
+                if source.is_empty() || source.chars().count() > 4096 {
+                    return Err("regex must contain 1..4096 characters".into());
                 }
-                regex::RegexBuilder::new(source)
-                    .size_limit(256 * 1024)
+                fancy_regex::RegexBuilder::new(source)
+                    .backtrack_limit(100_000)
                     .build()
                     .map_err(|error| error.to_string())
             })
@@ -696,7 +794,7 @@ impl Wait {
         mut updates: watch::Receiver<()>,
         idle: Option<Duration>,
         command: Option<&CommandRecord>,
-    ) -> (Output, &'static str) {
+    ) -> (Output, &'static str, Option<String>) {
         let deadline = Instant::now() + self.timeout;
         let mut idle_at = None;
         let mut observed = offset;
@@ -704,10 +802,10 @@ impl Wait {
             updates.borrow_and_update();
             let output = session.bridge.output_since(offset);
             if session.access.cancellation().is_cancelled() {
-                return (output, "cancelled");
+                return (output, "cancelled", None);
             }
             if session.bridge.cancellation().is_cancelled() {
-                return (output, "disconnected");
+                return (output, "disconnected", None);
             }
             let now = Instant::now();
             if let Some(command) = command {
@@ -735,23 +833,25 @@ impl Wait {
                 if let Some(&(_, end)) = command.completion.get() {
                     let after = end.saturating_sub(history.start) as usize;
                     match &self.pattern {
-                        None => return (output, "shell_exit"),
-                        Some(p)
-                            if history
-                                .bytes
-                                .get(after..)
-                                .is_some_and(|b| p.is_match(&session.encoding.decode(b))) =>
-                        {
-                            return (output, "matched");
+                        None => return (output, "shell_exit", None),
+                        Some(p) => {
+                            if let Some(bytes) = history.bytes.get(after..) {
+                                match p.find(&session.encoding.decode(bytes)) {
+                                    Ok(Some(m)) => {
+                                        return (output, "matched", Some(m.as_str().to_owned()));
+                                    }
+                                    Err(_) => return (output, "pattern_timeout", None),
+                                    Ok(None) => (),
+                                }
+                            }
                         }
-                        _ => (),
                     }
                 }
             } else if let Some(pattern) = &self.pattern {
-                if !output.bytes.is_empty()
-                    && pattern.is_match(&session.encoding.decode(&output.bytes))
-                {
-                    return (output, "matched");
+                match pattern.find(&session.encoding.decode(&output.bytes)) {
+                    Ok(Some(m)) => return (output, "matched", Some(m.as_str().to_owned())),
+                    Err(_) => return (output, "pattern_timeout", None),
+                    Ok(None) => (),
                 }
             } else if let Some(idle) = idle {
                 if output.end > observed {
@@ -759,13 +859,13 @@ impl Wait {
                     idle_at = Some(now + idle);
                 }
                 if idle_at.is_some_and(|due| now >= due) {
-                    return (output, "idle");
+                    return (output, "idle", None);
                 }
             } else if !output.bytes.is_empty() || self.timeout.is_zero() {
-                return (output, "available");
+                return (output, "available", None);
             }
             if now >= deadline {
-                return (output, "timeout");
+                return (output, "timeout", None);
             }
             tokio::select! {
                 () = session.access.cancellation().cancelled() => (),
@@ -824,10 +924,10 @@ fn output_result(
     reason: &str,
     written: Option<usize>,
     clean: bool,
-) -> (CallToolResult, u64) {
+) -> (Value, u64) {
     let mut page = &output.bytes[..output.bytes.len().min(limit)];
     if matches!((mode, session.encoding), (Mode::Text, Encoding::Utf8))
-        && !matches!(reason, "cancelled" | "disconnected")
+        && (reason != "disconnected" || page.len() < output.bytes.len())
     {
         // Skip known invalid subsequences, but retain an unfinished final character for the next page.
         let mut remaining = page;
@@ -842,7 +942,7 @@ fn output_result(
     }
     if matches!(mode, Mode::Text)
         && matches!(session.encoding, Encoding::Gbk | Encoding::Gb18030)
-        && !matches!(reason, "cancelled" | "disconnected")
+        && (reason != "disconnected" || page.len() < output.bytes.len())
     {
         page = &page[..complete_gb_prefix(page)];
     }
@@ -851,6 +951,9 @@ fn output_result(
         Mode::Hex => {
             let mut hex = String::with_capacity(page.len() * 2);
             for byte in page {
+                if !hex.is_empty() {
+                    hex.push(' ');
+                }
                 write!(&mut hex, "{byte:02x}").expect("writing to a String succeeds");
             }
             hex
@@ -859,12 +962,13 @@ fn output_result(
     let next = output.start + page.len() as u64;
     let mut response = json!({ "output": text, "start_cursor": output.start, "next_cursor": next,
         "observed_end_cursor": output.end, "dropped_bytes": output.start.saturating_sub(offset),
-        "truncated": output.bytes.len() > limit, "pending": next < output.end, "completion_reason": reason });
+        "truncated": output.bytes.len() > limit, "pending": next < output.end, "completion_reason": reason,
+        "last_rx_at":output.last_rx_at,"matched":null,"mode":mode,"timed_out":reason=="timeout","disconnected":session.bridge.cancellation().is_cancelled(),"exit_code":null });
     if let Some(size) = written {
         response["bytes_written"] = json!(size);
         response["exit_code"] = Value::Null;
     }
-    if clean {
+    if clean && matches!(mode, Mode::Text) {
         let history = session.bridge.output_since(0);
         let before = output.start.saturating_sub(history.start) as usize;
         let prefix = session
@@ -872,7 +976,7 @@ fn output_result(
             .decode(&history.bytes[..before.min(history.bytes.len())]);
         response["clean_output"] = json!(clean_page(&prefix, &session.encoding.decode(page)));
     }
-    (CallToolResult::structured(response), next)
+    (response, next)
 }
 
 // GBK and GB18030 decoders use the same lead/trail state machine. A four-byte
@@ -903,24 +1007,18 @@ fn complete_gb_prefix(bytes: &[u8]) -> usize {
     i
 }
 
-fn record_result(
-    result: &mut CallToolResult,
-    session: &Session,
-    command: &CommandRecord,
-    reason: &str,
-) {
+fn record_result(value: &mut Value, session: &Session, command: &CommandRecord, reason: &str) {
     let history = session.bridge.output_since(command.start);
     let code = command.completion.get().map(|(code, _)| *code).or_else(|| {
         command
             .marker(&session.encoding.decode(&history.bytes))
             .map(|(code, _)| code)
     });
-    let mut value = result.structured_content.take().unwrap_or_default();
     value["command_id"] = json!(command.id);
+    value["command_start_cursor"] = json!(command.start);
     value["exit_code"] = json!(code);
     value["command_completed"] = json!(code.is_some());
     value["prompt_matched"] = json!(reason == "matched");
-    *result = CallToolResult::structured(value);
 }
 
 fn clean_page(prefix: &str, text: &str) -> String {
@@ -939,16 +1037,17 @@ fn clean_page(prefix: &str, text: &str) -> String {
             state = match state {
                 State::Text if ch == '\x1b' => State::Escape,
                 State::Text => {
-                    if emit {
-                        if ch == '\r' && !cr {
+                    if matches!(ch, '\r' | '\n') {
+                        if emit && !cr {
                             out.push('\n');
-                        } else if !(ch == '\n' && cr)
-                            && (ch == '\n' || ch == '\t' || !ch.is_control())
-                        {
+                        }
+                        cr = ch == '\r';
+                    } else if ch == '\t' || (ch >= ' ' && ch != '\x7f') {
+                        if emit {
                             out.push(ch);
                         }
+                        cr = false;
                     }
-                    cr = ch == '\r';
                     State::Text
                 }
                 State::Escape if ch == '[' => State::Csi,
@@ -982,13 +1081,27 @@ fn busy() -> CallToolResult {
 }
 
 fn write_failure(error: io::Error) -> CallToolResult {
-    match error.kind() {
-        io::ErrorKind::WouldBlock => failure("busy", error),
-        io::ErrorKind::Interrupted => failure("cancelled", "write cancelled before starting"),
-        io::ErrorKind::NotConnected => failure("disconnected", error),
-        _ => failure(
-            "write_error",
-            format!("{error}; write may be partial, do not retry automatically"),
-        ),
+    if let Some(partial) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<bridge_core::PartialWrite>())
+    {
+        return CallToolResult::structured(
+            json!({"completion_reason":"partial_write","bytes_written":partial.0}),
+        );
     }
+    let result = match error.kind() {
+        io::ErrorKind::WouldBlock => failure("busy", error),
+        io::ErrorKind::Interrupted => {
+            CallToolResult::structured(json!({"completion_reason":"cancelled"}))
+        }
+        io::ErrorKind::NotConnected => {
+            CallToolResult::structured(json!({"completion_reason":"disconnected"}))
+        }
+        _ => {
+            return CallToolResult::structured(
+                json!({"completion_reason":"write_error","error":error.to_string(),"bytes_written":null,"write_outcome_uncertain":true}),
+            );
+        }
+    };
+    extend_result(result, json!({"bytes_written":0}))
 }

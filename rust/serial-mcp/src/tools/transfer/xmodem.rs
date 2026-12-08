@@ -3,9 +3,9 @@ use std::collections::VecDeque;
 
 pub(super) async fn command(b: &mut Board<'_>, send: bool) -> io::Result<Option<String>> {
     let candidates = if send {
-        ["rx", "rb", "rz"]
+        ["rx", "rz", "rb"]
     } else {
-        ["sx", "sb", "sz"]
+        ["sx", "sz", "sb"]
     };
     for (i, name) in candidates.into_iter().enumerate() {
         if !b.tools.contains(name) {
@@ -15,7 +15,10 @@ pub(super) async fn command(b: &mut Board<'_>, send: bool) -> io::Result<Option<
             return Ok(Some(name.into()));
         }
         let (_, help) = b.shell(&format!("{name} --help 2>&1")).await?;
-        if help.contains("-X") || help.contains("--xmodem") {
+        if help.lines().any(|line| {
+            line.to_ascii_lowercase().contains("xmodem")
+                && (line.contains("-X") || line.contains("--xmodem"))
+        }) {
             return Ok(Some(format!("{name} -X")));
         }
     }
@@ -179,6 +182,7 @@ pub(super) async fn transfer(
     let line =
         format!("printf '\\nSTB_%s\\n' {id}; {cmd} {path}; printf '\\n__MCP_%s:%d\\n' {id} \"$?\"");
     let bytes = encode(s, &line, Mode::Text, s.newline).map_err(err)?;
+    *s.command.lock().unwrap() = Some(CommandRecord::new(id.clone(), start));
     board.safe = false;
     board.operation.write(bytes, &s.access).await?;
     let mut wire = Wire {
@@ -209,9 +213,10 @@ pub(super) async fn transfer(
     }
     let record = CommandRecord::new(id, wire.cursor - wire.buf.len() as u64);
     let wait = Wait::new(None, 10_000, None).map_err(err)?;
-    let (out, reason) = wait
+    let (out, reason, _) = wait
         .collect(s, record.start, s.bridge.rx_updates(), None, Some(&record))
         .await;
+    *board.cursor = out.end;
     if reason != "shell_exit" {
         return Err(err("xmodem_exit_uncertain"));
     }

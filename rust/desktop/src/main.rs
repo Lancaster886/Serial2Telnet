@@ -157,7 +157,16 @@ impl Desktop {
             tabs,
             ports: Vec::new(),
             port_error: None,
-            mcp: McpSettings::with_legacy(context.storage, runtime.handle(), legacy.map(|l| l.mcp)),
+            mcp: McpSettings::with_legacy(
+                context.storage,
+                runtime.handle(),
+                legacy.map(|l| l.mcp),
+                mcp_settings::StartupOptions::parse(
+                    std::env::args_os()
+                        .skip(1)
+                        .filter_map(|v| v.into_string().ok()),
+                )?,
+            ),
             runtime,
         };
         desktop.refresh_ports();

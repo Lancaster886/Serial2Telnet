@@ -17,6 +17,43 @@ use crate::{
 
 const SETTINGS_KEY: &str = "mcp-service-v1";
 
+#[derive(Default)]
+pub(crate) struct StartupOptions {
+    port: Option<u16>,
+    skip_auto_start: bool,
+}
+
+impl StartupOptions {
+    pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> std::io::Result<Self> {
+        let mut options = Self::default();
+        while let Some(arg) = args.next() {
+            if arg == "--no-mcp" {
+                options.skip_auto_start = true;
+                continue;
+            }
+            let value = if arg == "--mcp-port" {
+                args.next()
+            } else if let Some(port) = arg.strip_prefix("--mcp-port=") {
+                Some(port.to_owned())
+            } else {
+                continue;
+            };
+            options.port = Some(
+                value
+                    .and_then(|s| s.parse().ok())
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "--mcp-port requires a port between 1 and 65535",
+                        )
+                    })?,
+            );
+        }
+        Ok(options)
+    }
+}
+
 pub(crate) struct McpSettings {
     pub(crate) bridges: Bridges,
     saved: Config,
@@ -29,6 +66,7 @@ pub(crate) struct McpSettings {
     restart: Option<Config>,
     import: Option<crate::legacy::Profiles>,
     import_confirmed: bool,
+    startup_port: Option<u16>,
 }
 
 struct Service {
@@ -43,13 +81,14 @@ struct Service {
 impl McpSettings {
     #[cfg(all(test, unix))]
     pub(crate) fn new(storage: Option<&dyn eframe::Storage>, runtime: &Handle) -> Self {
-        Self::with_legacy(storage, runtime, None)
+        Self::with_legacy(storage, runtime, None, StartupOptions::default())
     }
 
     pub(crate) fn with_legacy(
         storage: Option<&dyn eframe::Storage>,
         runtime: &Handle,
         legacy: Option<Config>,
+        options: StartupOptions,
     ) -> Self {
         let mut saved: Config = storage
             .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY))
@@ -68,9 +107,12 @@ impl McpSettings {
             restart: None,
             import: None,
             import_confirmed: false,
+            startup_port: options.port,
         };
-        if settings.saved.auto_start {
-            settings.start(settings.saved.clone(), runtime);
+        if settings.saved.auto_start && !options.skip_auto_start {
+            let mut config = settings.saved.clone();
+            config.port = options.port.unwrap_or(config.port);
+            settings.start(config, runtime);
         }
         settings
     }
@@ -79,7 +121,7 @@ impl McpSettings {
         if !self.open {
             self.form = self.saved.clone();
             self.host = self.saved.host.to_string();
-            self.port = self.saved.port.to_string();
+            self.port = self.startup_port.unwrap_or(self.saved.port).to_string();
             self.open = true;
         }
     }
@@ -368,6 +410,7 @@ impl McpSettings {
                     if save || apply {
                         match self.validated_form() {
                             Ok(config) => {
+                                self.startup_port=None;
                                 self.saved = config;
                                 if let Some(storage) = frame.storage_mut() {
                                     self.save(storage);

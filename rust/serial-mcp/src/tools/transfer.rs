@@ -4,14 +4,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bridge_core::SerialOperation;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     fs,
     io::{Read, Seek, Write},
     path::Path,
 };
 mod xmodem;
 
-#[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq)]
+#[derive(Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Direction {
     ToBoard,
@@ -39,17 +39,21 @@ fn q(s: &str) -> String {
 
 struct Board<'a> {
     session: &'a Session,
+    cursor: tokio::sync::MutexGuard<'a, u64>,
     operation: SerialOperation<'a>,
     safe: bool,
-    tools: HashSet<String>,
+    scripts: BTreeSet<String>,
+    tools: BTreeSet<String>,
 }
 impl<'a> Board<'a> {
     fn new(session: &'a Session) -> Option<Self> {
         Some(Self {
             session,
+            cursor: session.cursor.try_lock().ok()?,
             operation: session.bridge.try_operation()?,
             safe: true,
-            tools: HashSet::new(),
+            tools: BTreeSet::new(),
+            scripts: BTreeSet::new(),
         })
     }
     async fn shell(&mut self, cmd: &str) -> io::Result<(u8, String)> {
@@ -57,6 +61,7 @@ impl<'a> Board<'a> {
         // quoting a long filename or an HTTP Authorization header.
         if cmd.len() > 475 {
             let script = format!("/tmp/stb-cmd-{}", Uuid::new_v4().simple());
+            self.scripts.insert(script.clone());
             self.checked_line(&format!("umask 077; set -C; : > {script}"))
                 .await?;
             let result = async {
@@ -72,6 +77,7 @@ impl<'a> Board<'a> {
             .await;
             if self.safe {
                 self.checked_line(&format!("rm -f {script}")).await?;
+                self.scripts.remove(&script);
             }
             return result;
         }
@@ -92,19 +98,27 @@ impl<'a> Board<'a> {
             "printf '\\nSTB_%s\\n' {id}; ( {cmd} ); printf '\\n__MCP_%s:%d\\n' {id} \"$?\""
         );
         let data = encode(self.session, &line, Mode::Text, self.session.newline).map_err(err)?;
+        if matches!(self.session.newline, Newline::None) {
+            return Err(err("posix requires a command newline"));
+        }
+        let record = CommandRecord::new(id.clone(), start);
+        *self.session.command.lock().unwrap() = Some(record.clone());
         self.safe = false;
         self.operation.write(data, &self.session.access).await?;
-        let record = CommandRecord::new(id.clone(), start);
         let wait = Wait::new(None, 90_000, None).map_err(err)?;
-        let (out, reason) = wait
+        let (out, reason, _) = wait
             .collect(self.session, start, updates, None, Some(&record))
             .await;
+        *self.cursor = out.start + out.bytes.len().min(wait.max_bytes) as u64;
         if reason != "shell_exit" {
             return Err(err(format!(
                 "device_command_uncertain ({reason}); do not retry"
             )));
         }
         self.safe = true;
+        if out.start != start || out.bytes.len() > wait.max_bytes {
+            return Err(err("device_output_incomplete"));
+        }
         let text = self
             .session
             .encoding
@@ -128,7 +142,7 @@ impl<'a> Board<'a> {
         Ok(body)
     }
     async fn probe(&mut self) -> io::Result<()> {
-        let out=self.checked("for t in curl wget nc mkfifo mknod rx sx rb sb rz sz base64 sha256sum md5sum wc dd stty; do if command -v $t >/dev/null 2>&1; then echo $t; fi; done").await?;
+        let out=self.checked("for t in curl wget nc timeout mkfifo mknod rx sx rb sb rz sz base64 sha256sum md5sum wc dd stty; do if command -v $t >/dev/null 2>&1; then echo $t; fi; done").await?;
         self.tools = out.split_whitespace().map(str::to_owned).collect();
         Ok(())
     }
@@ -234,6 +248,25 @@ pub(super) async fn run(session: &Session, dav: &Store, args: TransferArgs) -> C
         );
     }
     let local = Path::new(&args.local_path);
+    if args.direction == Direction::ToBoard
+        && !local
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= limit as u64)
+    {
+        return failure(
+            "invalid_argument",
+            "local source missing or exceeds max_bytes",
+        );
+    }
+    if args.direction == Direction::FromBoard
+        && !local
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .is_dir()
+    {
+        return failure("invalid_argument", "local destination parent is missing");
+    }
     if args.direction == Direction::FromBoard && !args.overwrite && local.exists() {
         return failure("destination_exists", "local file already exists");
     }
@@ -245,26 +278,38 @@ pub(super) async fn run(session: &Session, dav: &Store, args: TransferArgs) -> C
     } else {
         "/tmp"
     };
-    let dir = format!("{parent}/.stb-{}", Uuid::new_v4().simple());
+    let id = Uuid::new_v4().simple().to_string();
+    let dir = format!("{parent}/.stb-{id}");
     let mut report = Report::default();
     let result = transfer(&mut board, dav, &args, &dir, limit, &mut report).await;
-    let cleaned = !report.created
+    let dir_clean = !report.created
         || board.safe && board.checked(&format!("rm -rf {}", q(&dir))).await.is_ok();
-    let failed = result.is_err();
+    let cleaned = dir_clean && board.scripts.is_empty() && board.safe;
     let mut result = result.unwrap_or_else(|e| json!({"success":false,"error":e.to_string()}));
+    result.as_object_mut().unwrap().extend(report.details);
+    result["transfer_id"] = json!(id);
+    result["direction"] = json!(args.direction);
+    result["local_path"] = json!(std::path::absolute(local).unwrap_or_else(|_| local.to_owned()));
+    result["remote_path"] = json!(remote);
+    result["tools"] = json!(board.tools);
+    if !board.safe {
+        result["command_id"] = json!(session.command.lock().unwrap().as_ref().map(|c| &c.id));
+        result["guidance"] =
+            json!("Read remaining output; do not retry the write or send cleanup blindly.");
+    }
     result["attempts"] = json!(report.attempts);
     result["cleanup_pending"] =
         json!(!cleaned || report.cleanup.iter().any(|item| item["deleted"] == false));
     result["cleanup"] = json!(report.cleanup);
     result["device_temp_cleaned"] = json!(cleaned);
     if !cleaned {
-        result["device_temp_paths"] = json!([dir]);
+        let mut paths = board.scripts;
+        if !dir_clean {
+            paths.insert(dir);
+        }
+        result["device_temp_paths"] = json!(paths);
     }
-    if failed {
-        CallToolResult::structured_error(result)
-    } else {
-        CallToolResult::structured(result)
-    }
+    CallToolResult::structured(result)
 }
 
 #[derive(Default)]
@@ -272,6 +317,7 @@ struct Report {
     created: bool,
     attempts: Vec<Value>,
     cleanup: Vec<Value>,
+    details: serde_json::Map<String, Value>,
 }
 
 async fn transfer(
@@ -334,6 +380,11 @@ async fn transfer(
     if size > limit {
         return Err(err("source_exceeds_max_bytes"));
     }
+    report.details.insert("bytes".into(), json!(size));
+    report
+        .details
+        .insert("checksum_algorithm".into(), json!(alg));
+    report.details.insert("checksum".into(), json!(hash));
     board
         .checked(&format!("umask 077; mkdir {}", q(dir)))
         .await?;
@@ -344,18 +395,24 @@ async fn transfer(
     let mut transport = None;
     let mut host_reachable = false;
     let mut board_reachable = false;
-    for ep in &dav.endpoints {
+    for (index, ep) in dav.endpoints.iter().enumerate() {
         let obj = dav.reserve(ep)?;
         let token = Uuid::new_v4().simple().to_string();
+        let mut status = "unavailable";
         let attempt = async {
             obj.put(token.clone(), token.len() as u64).await?;
             host_reachable = true;
+            status = "board_unreachable";
             if !board.http(&obj, &probe, false, dir).await?
                 || board.checked(&format!("cat {probe}")).await? != token
             {
                 return Err(err("board_unreachable"));
             }
             board_reachable = true;
+            report
+                .attempts
+                .push(json!({"server":index+1,"endpoint":ep.url,"status":"ready"}));
+            status = "transfer_failed";
             file.rewind()?;
             if upload {
                 obj.put(tokio::fs::File::from_std(file.try_clone()?), size as u64)
@@ -386,8 +443,10 @@ async fn transfer(
         }
         let deleted = obj.finish().await;
         report.cleanup.push(json!({"name":name,"deleted":deleted}));
-        report.attempts.push(json!({"endpoint":ep.url,"status":if attempt.is_ok(){"transferred"}else{"failed"},"error":attempt.as_ref().err().map(ToString::to_string)}));
-        if attempt.is_ok() {
+        if let Err(error) = attempt {
+            report.attempts.push(json!({"server":index+1,"endpoint":ep.url,"status":status,"error":error.to_string()}));
+        } else {
+            report.details.insert("endpoint".into(), json!(ep.url));
             transport = Some("webdav");
             break;
         }
@@ -398,11 +457,29 @@ async fn transfer(
             return Err(err("webdav_unavailable"));
         }
         None => {
+            report.details.insert(
+                "fallback_reason".into(),
+                json!("board_cannot_access_webdav"),
+            );
             file.rewind()?;
             let kind = if let Some(cmd) = xmodem::command(board, upload).await? {
+                report.details.insert("transport".into(), json!("xmodem"));
                 xmodem::transfer(board, &cmd, path, upload, &mut file, size).await?;
                 "xmodem"
             } else {
+                let detected: Vec<_> = board
+                    .tools
+                    .iter()
+                    .filter(|s| matches!(s.as_str(), "rz" | "sz" | "rb" | "sb"))
+                    .collect();
+                if !detected.is_empty() {
+                    report.details.insert("detected".into(), json!(detected));
+                    report
+                        .details
+                        .insert("supported".into(), json!(["rx/sx or lrzsz -X (XMODEM)"]));
+                    return Err(err("serial_protocol_not_supported"));
+                }
+                report.details.insert("transport".into(), json!("base64"));
                 serial_base64(board, path, upload, &mut file, size).await?;
                 "base64"
             };
@@ -472,8 +549,8 @@ async fn serial_base64(
     file: &mut fs::File,
     size: usize,
 ) -> io::Result<()> {
-    if !board.tools.contains("base64") {
-        return Err(err("missing_base64"));
+    if !board.tools.contains("base64") || !board.tools.contains("dd") {
+        return Err(err("base64_or_dd_missing"));
     }
     if upload {
         board.checked(&format!(": > {path}")).await?;
