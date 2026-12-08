@@ -9,7 +9,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::mcp::{self, Bridges, Config};
+use crate::{
+    CHROME, MUTED, ONLINE, SURFACE,
+    controls::{self, BORDER, ICON, INK, Icon},
+    mcp::{self, Bridges, Config},
+};
 
 const SETTINGS_KEY: &str = "mcp-service-v1";
 
@@ -18,6 +22,7 @@ pub(crate) struct McpSettings {
     saved: Config,
     form: Config,
     host: String,
+    port: String,
     open: bool,
     error: Option<String>,
     service: Option<Service>,
@@ -42,6 +47,7 @@ impl McpSettings {
             bridges: Bridges::default(),
             form: saved.clone(),
             host: saved.host.to_string(),
+            port: saved.port.to_string(),
             saved,
             open: false,
             error: None,
@@ -58,6 +64,7 @@ impl McpSettings {
         if !self.open {
             self.form = self.saved.clone();
             self.host = self.saved.host.to_string();
+            self.port = self.saved.port.to_string();
             self.open = true;
         }
     }
@@ -147,85 +154,170 @@ impl McpSettings {
         runtime: &Handle,
         frame: &mut eframe::Frame,
     ) {
-        let mut open = self.open;
-        egui::Window::new("MCP 服务")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
+        if !self.open {
+            return;
+        }
+        let panel = egui::Frame::popup(&ctx.style())
+            .fill(SURFACE)
+            .corner_radius(9)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .inner_margin(18);
+        let modal = egui::Modal::new(egui::Id::new("desktop-mcp-settings"))
+            .backdrop_color(egui::Color32::from_black_alpha(52))
+            .frame(panel)
             .show(ctx, |ui| {
-                ui.strong(self.status());
-                if let Some(service) = &self.service
-                    && service.running
-                    && !service.cancel.is_cancelled()
-                {
-                    let url = service.config.url();
-                    ui.horizontal(|ui| {
-                        ui.monospace(&url);
-                        if ui.button("复制地址").clicked() {
-                            ctx.copy_text(url);
+                ui.set_width(440.0_f32.min(ctx.content_rect().width() - 48.0));
+                ui.horizontal(|ui| {
+                    let (icon, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                    Icon::Plug.paint(ui, icon, ICON);
+                    ui.label(
+                        egui::RichText::new("MCP 设置")
+                            .size(16.0)
+                            .strong()
+                            .color(INK),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if controls::action(ui, Icon::Close, "", "关闭 MCP 设置", ICON).clicked()
+                        {
+                            self.open = false;
                         }
                     });
-                    if service.config.host.is_unspecified() {
-                        ui.label("局域网客户端请使用本机的局域网 IPv4 地址。");
-                    }
-                    if service.config != self.saved {
-                        ui.label("已保存配置与当前运行配置不同，重启后生效。");
-                    }
-                }
-                ui.separator();
-                egui::Grid::new("mcp-config")
-                    .spacing([10.0, 8.0])
+                });
+                ui.add_space(5.0);
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 144.0).max(80.0))
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label("监听 IPv4");
-                        ui.text_edit_singleline(&mut self.host);
-                        ui.end_row();
-                        ui.label("端口");
-                        ui.add(
-                            egui::DragValue::new(&mut self.form.port)
-                                .range(1..=u16::MAX)
-                                .speed(0),
-                        );
-                        ui.end_row();
-                        ui.label("认证");
-                        ui.checkbox(&mut self.form.auth_enabled, "启用 Bearer Token");
-                        ui.end_row();
-                        if self.form.auth_enabled {
-                            ui.label("Token");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.form.token)
-                                        .desired_width(175.0)
-                                        .password(true),
-                                );
-                                if ui.button("生成").clicked() {
-                                    self.form.token = format!(
-                                        "{}{}",
-                                        Uuid::new_v4().simple(),
-                                        Uuid::new_v4().simple()
-                                    );
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !self.form.token.is_empty(),
-                                        egui::Button::new("复制"),
-                                    )
-                                    .clicked()
+                        egui::Frame::new()
+                            .fill(CHROME)
+                            .corner_radius(6)
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let status = self.status();
+                                    let color = if status == "运行中" {
+                                        ONLINE
+                                    } else if self.error.is_some() {
+                                        ui.visuals().error_fg_color
+                                    } else {
+                                        MUTED
+                                    };
+                                    ui.colored_label(INK, "服务状态");
+                                    ui.colored_label(color, format!("●  {status}"));
+                                });
+                                if let Some(service) = &self.service
+                                    && service.running
+                                    && !service.cancel.is_cancelled()
                                 {
-                                    ctx.copy_text(self.form.token.clone());
+                                    let url = service.config.url();
+                                    ui.horizontal(|ui| {
+                                        ui.monospace(&url);
+                                        if controls::action(
+                                            ui,
+                                            Icon::Copy,
+                                            "复制地址",
+                                            "复制 MCP 地址",
+                                            ICON,
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx.copy_text(url);
+                                        }
+                                    });
+                                    if service.config.host.is_unspecified() {
+                                        ui.label("局域网客户端请使用本机的局域网 IPv4 地址。");
+                                    }
+                                    if service.config != self.saved {
+                                        ui.label("已保存配置与当前运行配置不同，重启后生效。");
+                                    }
                                 }
                             });
-                            ui.end_row();
+                        ui.add_space(8.0);
+                        egui::Grid::new("mcp-config")
+                            .min_col_width(78.0)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("监听 IPv4");
+                                ui.add(controls::text_field(&mut self.host, 188.0));
+                                ui.end_row();
+                                ui.label("端口");
+                                ui.add(controls::text_field(&mut self.port, 76.0));
+                                ui.end_row();
+                                ui.label("认证");
+                                controls::switch(
+                                    ui,
+                                    &mut self.form.auth_enabled,
+                                    "启用 Bearer Token",
+                                    INK,
+                                );
+                                ui.end_row();
+                                if self.form.auth_enabled {
+                                    ui.label("Token");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            controls::text_field(&mut self.form.token, 164.0)
+                                                .password(true),
+                                        );
+                                        if ui.add(controls::button("生成")).clicked() {
+                                            self.form.token = format!(
+                                                "{}{}",
+                                                Uuid::new_v4().simple(),
+                                                Uuid::new_v4().simple()
+                                            );
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.form.token.is_empty(),
+                                                controls::button("复制"),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx.copy_text(self.form.token.clone());
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                                ui.label("启动方式");
+                                controls::switch(
+                                    ui,
+                                    &mut self.form.auto_start,
+                                    "随桌面程序自动启动",
+                                    INK,
+                                );
+                                ui.end_row();
+                            });
+                        if let Some(error) = &self.error {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
                         }
                     });
-                ui.checkbox(&mut self.form.auto_start, "随桌面程序自动启动");
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let save = ui.button("保存配置").clicked();
+                    if let Some(service) = &self.service
+                        && ui.add(controls::button("停止服务")).clicked()
+                    {
+                        self.restart = None;
+                        service.cancel.cancel();
+                    }
                     let apply_text = if self.service.is_some() {
                         "保存并重启"
                     } else {
                         "保存并启动"
                     };
-                    let apply = ui.button(apply_text).clicked();
+                    let (apply, save) = ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let apply = ui
+                                .add(
+                                    controls::button(apply_text)
+                                        .fill(egui::Color32::from_rgb(229, 239, 255)),
+                                )
+                                .clicked();
+                            (apply, ui.add(controls::button("保存配置")).clicked())
+                        })
+                        .inner;
                     if save || apply {
                         match self.validated_form() {
                             Ok(config) => {
@@ -242,18 +334,11 @@ impl McpSettings {
                             Err(error) => self.error = Some(error.into()),
                         }
                     }
-                    if let Some(service) = &self.service
-                        && ui.button("停止服务").clicked()
-                    {
-                        self.restart = None;
-                        service.cancel.cancel();
-                    }
                 });
-                if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
             });
-        self.open = open;
+        if modal.should_close() {
+            self.open = false;
+        }
     }
 
     fn validated_form(&self) -> Result<Config, &'static str> {
@@ -264,6 +349,13 @@ impl McpSettings {
             .map_err(|_| "请输入有效的 IPv4 监听地址。")?;
         let config = Config {
             host,
+            port: self
+                .port
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or("端口必须在 1 到 65535 之间。")?,
             ..self.form.clone()
         };
         config.validate()?;

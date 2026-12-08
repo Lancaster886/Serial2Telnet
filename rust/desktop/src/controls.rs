@@ -3,27 +3,33 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, U
 pub(crate) const BORDER: Color32 = Color32::from_rgb(201, 210, 221);
 pub(crate) const INK: Color32 = Color32::from_rgb(51, 69, 91);
 pub(crate) const ICON: Color32 = Color32::from_rgb(100, 116, 135);
-pub(crate) const HEIGHT: f32 = 34.0;
+pub(crate) const HEIGHT: f32 = 32.0;
+pub(crate) const FIELD_FONT: f32 = 13.0;
 
-pub(crate) fn listener_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .font(FontId::monospace(14.0))
-            .text_color(INK)
-            .background_color(Color32::WHITE)
-            .margin(egui::Margin::symmetric(13, 0))
-            .vertical_align(egui::Align::Center)
-            .min_size(vec2(width, HEIGHT))
-            .desired_width(width - 26.0),
-    )
+pub(crate) fn text_field(value: &mut String, width: f32) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(value)
+        .font(FontId::monospace(FIELD_FONT))
+        .text_color(INK)
+        .background_color(Color32::WHITE)
+        .margin(egui::Margin::symmetric(12, 0))
+        .vertical_align(egui::Align::Center)
+        .min_size(vec2(width, HEIGHT))
+        .desired_width(width - 24.0)
+}
+
+pub(crate) fn button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).size(FIELD_FONT).color(INK))
+        .min_size(vec2(52.0, HEIGHT))
+        .corner_radius(6)
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(181, 196, 210)))
 }
 
 pub(crate) fn selector(id: &str, value: &str) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(id)
-        .width(123.0)
+        .width(116.0)
         .selected_text(
             egui::RichText::new(value)
-                .size(14.0)
+                .size(FIELD_FONT)
                 .color(Color32::from_rgb(83, 100, 121)),
         )
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -126,11 +132,11 @@ pub(crate) fn action(
     let size = if matches!(icon, Icon::Close) {
         12.0
     } else {
-        17.0
+        16.0
     };
     let text = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), color);
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.5), color);
     let gap = if label.is_empty() { 0.0 } else { 7.0 };
     let (rect, response) =
         ui.allocate_exact_size(vec2(size + gap + text.size().x + 8.0, 26.0), Sense::click());
@@ -160,31 +166,24 @@ pub(crate) fn action(
     response.on_hover_text(tooltip)
 }
 
-pub(crate) fn follow_switch(ui: &mut Ui, follow: &mut bool) {
-    let text = ui.painter().layout_no_wrap(
-        "自动滚动".into(),
-        FontId::proportional(13.0),
-        Color32::from_rgb(197, 209, 223),
-    );
+pub(crate) fn switch(ui: &mut Ui, value: &mut bool, label: &str, color: Color32) {
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(12.5), color);
     let (rect, mut response) =
         ui.allocate_exact_size(vec2(35.0 + text.size().x, 26.0), Sense::click());
     if response.clicked() {
-        *follow = !*follow;
+        *value = !*value;
         response.mark_changed();
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            ui.is_enabled(),
-            *follow,
-            "自动滚动",
-        )
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label)
     });
     let track = Rect::from_center_size(pos2(rect.left() + 13.5, rect.center().y), vec2(27., 15.));
     ui.painter().rect_filled(
         track,
         8,
-        if *follow {
+        if *value {
             Color32::from_rgb(82, 143, 228)
         } else {
             ICON
@@ -194,11 +193,11 @@ pub(crate) fn follow_switch(ui: &mut Ui, follow: &mut bool) {
         ui.painter().rect_stroke(
             track.expand(1.),
             9,
-            Stroke::new(1.0_f32, Color32::WHITE),
+            Stroke::new(1.0_f32, color),
             egui::StrokeKind::Outside,
         );
     }
-    let x = if *follow {
+    let x = if *value {
         track.right() - 7.5
     } else {
         track.left() + 7.5

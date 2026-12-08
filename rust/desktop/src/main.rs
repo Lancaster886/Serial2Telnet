@@ -112,8 +112,11 @@ impl Desktop {
             widgets.hovered.bg_stroke.color = ACCENT;
             widgets.hovered.weak_bg_fill = CHROME;
             style.visuals.selection.stroke.color = ACCENT;
-            style.spacing.interact_size.y = 27.0;
-            style.spacing.button_padding = egui::vec2(9.0, 4.0);
+            for font in style.text_styles.values_mut() {
+                font.size *= 0.96;
+            }
+            style.spacing.interact_size.y = 26.0;
+            style.spacing.button_padding = egui::vec2(8.0, 4.0);
         });
         let mut desktop = Self {
             active: 0,
@@ -185,7 +188,7 @@ impl eframe::App for Desktop {
             .show(context, |ui| {
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width() - 100.0, 37.0),
+                        egui::vec2(ui.available_width() - 94.0, 35.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             egui::ScrollArea::horizontal()
@@ -511,7 +514,7 @@ impl Tab {
                             egui::Label::new(
                                 RichText::new(name)
                                     .monospace()
-                                    .size(15.0)
+                                    .size(14.0)
                                     .strong()
                                     .color(INK),
                             )
@@ -619,7 +622,7 @@ impl Tab {
                 Some(BridgeState::Stopping) => ("断开中", MUTED),
                 _ => ("未连接", MUTED),
             };
-            let (badge, _) = ui.allocate_exact_size(egui::vec2(72., 27.), egui::Sense::hover());
+            let (badge, _) = ui.allocate_exact_size(egui::vec2(68., 26.), egui::Sense::hover());
             ui.painter().rect_filled(
                 badge,
                 5,
@@ -642,16 +645,13 @@ impl Tab {
                 if ui
                     .add_enabled(
                         !self.closing && !matches!(state, Some(BridgeState::Stopping)),
-                        connection_button("断开"),
+                        controls::button("断开"),
                     )
                     .clicked()
                 {
                     bridge.request_stop();
                 }
-            } else if ui
-                .add_enabled(editable, connection_button("连接"))
-                .clicked()
-            {
+            } else if ui.add_enabled(editable, controls::button("连接")).clicked() {
                 self.start(handle);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -666,13 +666,16 @@ impl Tab {
             ui.spacing_mut().item_spacing.x = 12.0;
             ui.add_space(7.0);
             ui.label("Telnet 监听地址");
-            if controls::listener_field(ui, &mut self.address, 146.0).changed()
+            if ui
+                .add(controls::text_field(&mut self.address, 138.0))
+                .changed()
                 && let Ok(address) = self.address.trim().parse()
             {
                 self.config.listen.set_ip(address);
             }
             ui.label("端口");
-            if controls::listener_field(ui, &mut self.port, 80.0)
+            if ui
+                .add(controls::text_field(&mut self.port, 76.0))
                 .on_hover_text("0 为自动分配端口")
                 .changed()
                 && let Ok(port) = self.port.trim().parse()
@@ -721,7 +724,7 @@ impl Tab {
                         .add(
                             egui::Label::new(
                                 RichText::new("串口终端")
-                                    .size(14.0)
+                                    .size(13.0)
                                     .strong()
                                     .color(Color32::WHITE),
                             )
@@ -765,7 +768,12 @@ impl Tab {
                             ui.ctx().copy_text(self.terminal.contents());
                         }
                         ui.separator();
-                        controls::follow_switch(ui, &mut self.follow);
+                        controls::switch(
+                            ui,
+                            &mut self.follow,
+                            "自动滚动",
+                            Color32::from_rgb(197, 209, 223),
+                        );
                     });
                 });
             });
@@ -788,14 +796,14 @@ impl Tab {
             })
             .inner_margin(egui::Margin::symmetric(21, 17))
             .show(ui, |ui| {
-                let line_height = 24.0;
+                let line_height = 23.0;
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .stick_to_bottom(self.follow)
                     .show_rows(ui, line_height, self.terminal.count(), |ui, rows| {
                         for index in rows {
                             let line = self.terminal.line(index);
-                            let font = egui::FontId::monospace(17.0);
+                            let font = egui::FontId::monospace(16.0);
                             let galley = ui.painter().layout_no_wrap(
                                 line.to_owned(),
                                 font,
@@ -969,13 +977,6 @@ impl Tab {
                 ui.end_row();
             });
     }
-}
-
-fn connection_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).size(14.0).color(INK))
-        .min_size(egui::vec2(56.0, HEIGHT))
-        .corner_radius(6)
-        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(181, 196, 210)))
 }
 
 fn choose<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, value: &mut T, choices: &[(T, &str)]) {
