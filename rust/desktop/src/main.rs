@@ -3,6 +3,8 @@
 mod mcp;
 mod mcp_settings;
 mod terminal;
+#[cfg(windows)]
+mod window_icons;
 
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
@@ -26,18 +28,30 @@ fn main() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_app_id("serial-telnet-bridge-rust")
         .with_inner_size([900.0, 610.0])
-        .with_min_inner_size([655.0, 390.0])
-        .with_icon(
-            eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/app-icon.png"))
-                .expect("the project icon is a PNG"),
-        );
+        .with_min_inner_size([655.0, 390.0]);
+    #[cfg(not(windows))]
+    let viewport = viewport.with_icon(
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/app-icon.png"))
+            .expect("the project icon is a PNG"),
+    );
+    // An empty icon disables eframe's default icon setter so it won't overwrite the ICO.
+    #[cfg(windows)]
+    let viewport = viewport.with_icon(egui::IconData::default());
+    #[cfg(windows)]
+    let icons = window_icons::WindowIcons::load()
+        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+
     eframe::run_native(
         TITLE,
         eframe::NativeOptions {
             viewport,
             ..Default::default()
         },
-        Box::new(|context| Ok(Box::new(Desktop::new(context)?))),
+        Box::new(|context| {
+            #[cfg(windows)]
+            icons.set(context)?;
+            Ok(Box::new(Desktop::new(context)?))
+        }),
     )
 }
 
