@@ -1,4 +1,4 @@
-# 串口 Telnet 桥接器：Rust 预览
+# 串口 Telnet 桥接器：构建与使用
 
 - `bridge-core`：可在进程内使用的串口和 Telnet 核心，管理连接、收发计数和一段原始输出历史。
 - `serial-telnet-desktop`：Windows / Linux 桌面程序，直接调用核心。关闭标签会停止该路桥接，退出窗口会停止所有桥接并释放串口和监听端口。重新打开时恢复配置，按需手动启动。
@@ -69,6 +69,6 @@ rust/target/release/serial-telnet-headless --config ./config.toml --check-config
 rust/target/release/serial-telnet-headless --config ./config.toml
 ```
 
-## 预览范围
+## 与 v0.4 的兼容性
 
-目前预览支持多路桥接、基本 Telnet 协商、常用串口参数和终端输出。旧版配置导入以及 1.5 停止位、Mark/Space 校验和 DSR/DTR 流控仍需迁移。Rust 无界面版暂不提供 MCP，原 Python 服务配置中的 `[mcp]`、`[[webdav]]` 和 `service.state_directory` 不受支持。两版使用同一串口时须先停止其中一个。
+目前支持多路桥接、基本 Telnet 协商、常用串口参数和终端输出。旧版配置导入以及 1.5 停止位、Mark/Space 校验和 DSR/DTR 流控尚未支持。Rust 无界面版暂不提供 MCP，原 Python 服务配置中的 `[mcp]`、`[[webdav]]` 和 `service.state_directory` 不受支持。两版使用同一串口时须先停止其中一个。

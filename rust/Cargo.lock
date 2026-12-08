@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "serial-telnet-desktop"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "bridge-core",
@@ -2687,7 +2687,7 @@ dependencies = [
 
 [[package]]
 name = "serial-telnet-headless"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "bridge-core",
  "serde",
